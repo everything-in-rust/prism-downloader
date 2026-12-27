@@ -51,5 +51,8 @@ cargo run --release -p prism-cli -- download https://example.com/archive.zip --e
 cargo run --release -p prism-cli -- extract ./archive.zip -o ./out
 ```
 
+## Privacy
+Prism Downloader collects **zero telemetry, analytics, or personal data** and communicates only with download hosts you choose and your local bridge (`127.0.0.1:41920`). See the full [Privacy Policy](PRIVACY.md).
+
 ## License
 MIT
