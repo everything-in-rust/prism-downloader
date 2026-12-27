@@ -8,8 +8,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use config::AppConfig;
-use eframe::egui::{self, Color32, Pos2, RichText, Rounding, Sense, Stroke, Vec2};
+use eframe::egui::{self, Color32, ColorImage, Pos2, RichText, Rounding, Stroke, TextureHandle, Vec2};
 use manager::{DownloadEntry, DownloadManager, DownloadStatus, NewDownloadRequest};
+use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
+use tray_icon::{Icon as TrayIconImage, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+
+const LOGO_BYTES: &[u8] = include_bytes!("../assets/prism.png");
 
 // Restrained precision dark palette (Operate mode)
 const BG_APP: Color32 = Color32::from_rgb(11, 15, 23);
@@ -41,6 +45,13 @@ enum ViewMode {
     Settings,
 }
 
+struct TrayHandle {
+    _tray: TrayIcon,
+    open_id: MenuId,
+    toggle_id: MenuId,
+    quit_id: MenuId,
+}
+
 struct PrismApp {
     _runtime: tokio::runtime::Runtime,
     manager: DownloadManager,
@@ -50,11 +61,17 @@ struct PrismApp {
     url_input: String,
     view: ViewMode,
     tab: FilterTab,
+    logo_tex: Option<TextureHandle>,
+    tray: Option<TrayHandle>,
+    quitting: bool,
 }
 
 impl PrismApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         apply_prism_theme(&cc.egui_ctx);
+
+        let logo_tex = load_logo_texture(&cc.egui_ctx);
+        let tray = create_system_tray();
 
         let config = AppConfig::load();
         let initial_view = if config.setup_complete {
@@ -83,6 +100,64 @@ impl PrismApp {
             url_input: String::new(),
             view: initial_view,
             tab: FilterTab::All,
+            logo_tex,
+            tray,
+            quitting: false,
+        }
+    }
+
+    fn handle_tray_and_close(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.viewport().close_requested()) && self.config.minimize_to_tray && !self.quitting {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+
+        let Some(tray) = &self.tray else {
+            return;
+        };
+
+        while let Ok(event) = TrayIconEvent::receiver().try_recv() {
+            let restore = matches!(
+                event,
+                TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    ..
+                } | TrayIconEvent::DoubleClick {
+                    button: MouseButton::Left,
+                    ..
+                }
+            );
+            if restore {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+        }
+
+        let mut clicked_open = false;
+        let mut clicked_toggle = false;
+        let mut clicked_quit = false;
+
+        while let Ok(event) = MenuEvent::receiver().try_recv() {
+            if event.id == tray.open_id {
+                clicked_open = true;
+            } else if event.id == tray.toggle_id {
+                clicked_toggle = true;
+            } else if event.id == tray.quit_id {
+                clicked_quit = true;
+            }
+        }
+
+        if clicked_open {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+        if clicked_toggle {
+            self.toggle_autopilot();
+        }
+        if clicked_quit {
+            self.quitting = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
 
@@ -123,7 +198,9 @@ impl PrismApp {
 
 impl eframe::App for PrismApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        let refresh_ms = if self.manager.has_active() { 160 } else { 700 };
+        self.handle_tray_and_close(ctx);
+
+        let refresh_ms = if self.manager.has_active() { 160 } else { 300 };
         ctx.request_repaint_after(Duration::from_millis(refresh_ms));
 
         let online = self.bridge_online.load(Ordering::Relaxed);
@@ -144,7 +221,7 @@ impl eframe::App for PrismApp {
             )
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
-                    draw_prism_mark(ui, 16.0);
+                    render_logo(ui, self.logo_tex.as_ref(), 22.0);
                     ui.add_space(6.0);
                     ui.label(
                         RichText::new("Prism Downloader")
@@ -249,7 +326,7 @@ impl PrismApp {
                             ui.set_min_width(400.0);
 
                             ui.horizontal(|ui| {
-                                draw_prism_mark(ui, 20.0);
+                                render_logo(ui, self.logo_tex.as_ref(), 28.0);
                                 ui.add_space(8.0);
                                 ui.label(
                                     RichText::new("Set up Prism once")
@@ -346,7 +423,17 @@ impl PrismApp {
         ui.add_space(6.0);
         ui.checkbox(
             &mut self.config.auto_start_on_login,
-            RichText::new("Start Prism silently when Windows opens").color(TEXT_PRIMARY),
+            RichText::new("Start Prism automatically when you sign in").color(TEXT_PRIMARY),
+        );
+        ui.add_space(6.0);
+        ui.checkbox(
+            &mut self.config.minimize_to_tray,
+            RichText::new("Keep running in system tray when closed").color(TEXT_PRIMARY),
+        );
+        ui.add_space(6.0);
+        ui.checkbox(
+            &mut self.config.desktop_shortcut,
+            RichText::new("Create a Desktop shortcut").color(TEXT_PRIMARY),
         );
     }
 
@@ -708,19 +795,68 @@ fn row_action_button(ui: &mut egui::Ui, label: &str, color: Color32) -> bool {
     resp.clicked()
 }
 
-fn draw_prism_mark(ui: &mut egui::Ui, size: f32) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
-    let top = Pos2::new(rect.center().x, rect.top() + 1.0);
-    let left = Pos2::new(rect.left() + 1.0, rect.bottom() - 1.0);
-    let right = Pos2::new(rect.right() - 1.0, rect.bottom() - 1.0);
-    let mid_bottom = Pos2::new(rect.center().x, rect.bottom() - 1.0);
-    let painter = ui.painter();
-    painter.add(egui::Shape::convex_polygon(
-        vec![top, right, left],
-        Color32::TRANSPARENT,
-        Stroke::new(1.6_f32, ACCENT),
-    ));
-    painter.line_segment([top, mid_bottom], Stroke::new(1.2_f32, Color32::from_rgb(125, 211, 252)));
+fn render_logo(ui: &mut egui::Ui, tex: Option<&TextureHandle>, size: f32) {
+    if let Some(t) = tex {
+        ui.add(
+            egui::Image::new(t)
+                .fit_to_exact_size(Vec2::splat(size))
+                .rounding(Rounding::same(5.0)),
+        );
+    }
+}
+
+fn load_logo_texture(ctx: &egui::Context) -> Option<TextureHandle> {
+    let img = image::load_from_memory(LOGO_BYTES).ok()?.to_rgba8();
+    let size = [img.width() as usize, img.height() as usize];
+    let color_image = ColorImage::from_rgba_unmultiplied(size, img.as_raw());
+    Some(ctx.load_texture("prism_logo", color_image, egui::TextureOptions::LINEAR))
+}
+
+fn load_window_icon() -> Option<egui::IconData> {
+    let img = image::load_from_memory(LOGO_BYTES).ok()?.to_rgba8();
+    let (width, height) = img.dimensions();
+    Some(egui::IconData {
+        rgba: img.into_raw(),
+        width,
+        height,
+    })
+}
+
+fn create_system_tray() -> Option<TrayHandle> {
+    let img = image::load_from_memory(LOGO_BYTES)
+        .ok()?
+        .resize_exact(32, 32, image::imageops::FilterType::Lanczos3)
+        .to_rgba8();
+    let (w, h) = img.dimensions();
+    let icon = TrayIconImage::from_rgba(img.into_raw(), w, h).ok()?;
+
+    let menu = Menu::new();
+    let open_item = MenuItem::new("Open Prism Downloader", true, None);
+    let toggle_item = MenuItem::new("Toggle Autopilot", true, None);
+    let quit_item = MenuItem::new("Quit Prism", true, None);
+
+    let open_id = open_item.id().clone();
+    let toggle_id = toggle_item.id().clone();
+    let quit_id = quit_item.id().clone();
+
+    let _ = menu.append(&open_item);
+    let _ = menu.append(&toggle_item);
+    let _ = menu.append(&PredefinedMenuItem::separator());
+    let _ = menu.append(&quit_item);
+
+    let tray = TrayIconBuilder::new()
+        .with_tooltip("Prism Downloader — Autopilot")
+        .with_icon(icon)
+        .with_menu(Box::new(menu))
+        .build()
+        .ok()?;
+
+    Some(TrayHandle {
+        _tray: tray,
+        open_id,
+        toggle_id,
+        quit_id,
+    })
 }
 
 fn format_bytes(bytes: u64) -> String {
@@ -768,11 +904,16 @@ fn main() -> eframe::Result<()> {
         .with_target(false)
         .init();
 
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("Prism Downloader")
+        .with_inner_size([880.0, 580.0])
+        .with_min_inner_size([620.0, 420.0]);
+    if let Some(icon) = load_window_icon() {
+        viewport = viewport.with_icon(icon);
+    }
+
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Prism Downloader")
-            .with_inner_size([880.0, 580.0])
-            .with_min_inner_size([620.0, 420.0]),
+        viewport,
         ..Default::default()
     };
 

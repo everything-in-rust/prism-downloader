@@ -107,7 +107,7 @@ chrome.contextMenus.onClicked.addListener(async (info) => {
     });
     chrome.notifications.create({
       type: "basic",
-      iconUrl: "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSI2NCIgaGVpZ2h0PSI2NCI+PHJlY3Qgd2lkdGg9IjY0IiBoZWlnaHQ9IjY0IiByeD0iMTQiIGZpbGw9IiMwYjBmMTciLz48cG9seWdvbiBwb2ludHM9IjMyLDE0IDUyLDUwIDEyLDUwIiBmaWxsPSJub25lIiBzdHJva2U9IiMyMmQzZWUiIHN0cm9rZS13aWR0aD0iNCIvPjwvc3ZnPg==",
+      iconUrl: chrome.runtime.getURL("icons/icon128.png"),
       title: "Sent to Prism Downloader",
       message: info.linkUrl,
     });

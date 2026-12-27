@@ -14,6 +14,7 @@ fn main() {
         );
         res.set("OriginalFilename", "prism-app.exe");
         res.set("InternalName", "prism-app");
+        res.set_icon("assets/prism.ico");
         if let Err(err) = res.compile() {
             println!("cargo:warning=failed to embed Windows version metadata: {err}");
         }

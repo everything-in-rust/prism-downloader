@@ -73,6 +73,7 @@ impl DownloadManager {
     pub fn update_config(&self, config: AppConfig) {
         config.save();
         config.apply_autostart();
+        config.apply_desktop_shortcut();
         self.inner.lock().unwrap().config = config;
     }
 
