@@ -140,7 +140,7 @@ impl eframe::App for PrismApp {
                 egui::Frame::none()
                     .fill(BG_SURFACE)
                     .inner_margin(egui::Margin::symmetric(20.0, 0.0))
-                    .stroke(Stroke::new(1.0, BORDER_SUBTLE)),
+                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE)),
             )
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
@@ -167,7 +167,7 @@ impl eframe::App for PrismApp {
                         } else {
                             Color32::TRANSPARENT
                         })
-                        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                         .rounding(Rounding::same(6.0))
                         .min_size(Vec2::new(68.0, 28.0));
 
@@ -193,7 +193,7 @@ impl eframe::App for PrismApp {
                             RichText::new(auto_text).size(12.5).color(TEXT_PRIMARY),
                         )
                         .fill(BG_CONTROL)
-                        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                         .rounding(Rounding::same(999.0))
                         .min_size(Vec2::new(124.0, 28.0));
 
@@ -241,7 +241,7 @@ impl PrismApp {
 
                     egui::Frame::none()
                         .fill(BG_SURFACE)
-                        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                         .rounding(Rounding::same(12.0))
                         .inner_margin(egui::Margin::same(28.0))
                         .show(ui, |ui| {
@@ -499,7 +499,7 @@ impl PrismApp {
         let sep_rect = ui.available_rect_before_wrap();
         ui.painter().line_segment(
             [Pos2::new(sep_rect.left(), sep_rect.top() + 2.0), Pos2::new(sep_rect.right(), sep_rect.top() + 2.0)],
-            Stroke::new(1.0, BORDER_SUBTLE),
+            Stroke::new(1.0_f32, BORDER_SUBTLE),
         );
         ui.add_space(6.0);
 
@@ -564,7 +564,7 @@ impl PrismApp {
                     let r = ui.available_rect_before_wrap();
                     ui.painter().line_segment(
                         [Pos2::new(r.left(), r.top()), Pos2::new(r.right(), r.top())],
-                        Stroke::new(1.0, BORDER_SUBTLE),
+                        Stroke::new(1.0_f32, BORDER_SUBTLE),
                     );
                 }
             }
@@ -586,7 +586,7 @@ fn tab_button(ui: &mut egui::Ui, current: &mut FilterTab, value: FilterTab, labe
                 Pos2::new(resp.rect.left(), resp.rect.bottom() + 4.0),
                 Pos2::new(resp.rect.right(), resp.rect.bottom() + 4.0),
             ],
-            Stroke::new(2.0, ACCENT),
+            Stroke::new(2.0_f32, ACCENT),
         );
     }
     if resp.clicked() {
@@ -718,9 +718,9 @@ fn draw_prism_mark(ui: &mut egui::Ui, size: f32) {
     painter.add(egui::Shape::convex_polygon(
         vec![top, right, left],
         Color32::TRANSPARENT,
-        Stroke::new(1.6, ACCENT),
+        Stroke::new(1.6_f32, ACCENT),
     ));
-    painter.line_segment([top, mid_bottom], Stroke::new(1.2, Color32::from_rgb(125, 211, 252)));
+    painter.line_segment([top, mid_bottom], Stroke::new(1.2_f32, Color32::from_rgb(125, 211, 252)));
 }
 
 fn format_bytes(bytes: u64) -> String {
@@ -744,16 +744,16 @@ fn apply_prism_theme(ctx: &egui::Context) {
     visuals.window_fill = BG_SURFACE;
     visuals.panel_fill = BG_APP;
     visuals.extreme_bg_color = BG_CONTROL;
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER_SUBTLE);
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
     visuals.widgets.inactive.bg_fill = BG_CONTROL;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, BORDER_SUBTLE);
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
     visuals.widgets.inactive.rounding = Rounding::same(7.0);
     visuals.widgets.hovered.bg_fill = Color32::from_rgb(33, 44, 64);
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, ACCENT);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, ACCENT);
     visuals.widgets.hovered.rounding = Rounding::same(7.0);
     visuals.widgets.active.bg_fill = Color32::from_rgb(39, 53, 76);
     visuals.selection.bg_fill = ACCENT;
-    visuals.selection.stroke = Stroke::new(1.0, ACCENT_INK);
+    visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT_INK);
     ctx.set_visuals(visuals);
 
     let mut style = (*ctx.style()).clone();

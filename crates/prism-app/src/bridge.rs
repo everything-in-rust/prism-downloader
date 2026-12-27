@@ -71,23 +71,27 @@ async fn handle_connection(mut stream: TcpStream, manager: DownloadManager) -> s
         }
     }
 
-    let header_str = String::from_utf8_lossy(&buf[..header_end]);
-    let mut lines = header_str.lines();
-    let request_line = lines.next().unwrap_or("");
-    let mut parts = request_line.split_whitespace();
-    let method = parts.next().unwrap_or("");
-    let path = parts.next().unwrap_or("");
+    let (method, path, content_length) = {
+        let header_str = String::from_utf8_lossy(&buf[..header_end]);
+        let mut lines = header_str.lines();
+        let request_line = lines.next().unwrap_or("");
+        let mut parts = request_line.split_whitespace();
+        let method = parts.next().unwrap_or("").to_string();
+        let path = parts.next().unwrap_or("").to_string();
 
-    let content_length = lines
-        .find_map(|line| {
-            let (k, v) = line.split_once(':')?;
-            if k.trim().eq_ignore_ascii_case("content-length") {
-                v.trim().parse::<usize>().ok()
-            } else {
-                None
-            }
-        })
-        .unwrap_or(0);
+        let content_length = lines
+            .find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                if k.trim().eq_ignore_ascii_case("content-length") {
+                    v.trim().parse::<usize>().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+
+        (method, path, content_length)
+    };
 
     let body_start = header_end + 4;
     while buf.len() < body_start + content_length {
@@ -99,7 +103,7 @@ async fn handle_connection(mut stream: TcpStream, manager: DownloadManager) -> s
     }
     let body = &buf[body_start..buf.len().min(body_start + content_length)];
 
-    match (method, path) {
+    match (method.as_str(), path.as_str()) {
         ("OPTIONS", _) => {
             let resp = "HTTP/1.1 204 No Content\r\n\
                         Access-Control-Allow-Origin: *\r\n\
