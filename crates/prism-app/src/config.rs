@@ -76,20 +76,30 @@ impl AppConfig {
     pub fn apply_autostart(&self) {
         #[cfg(windows)]
         {
-            use std::process::Command;
-            let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
-            let value_name = "PrismDownloader";
+            // Use a transparent Startup folder shortcut instead of invoking `reg.exe`.
+            let Some(appdata) = std::env::var_os("APPDATA") else {
+                return;
+            };
+            let startup_dir = PathBuf::from(appdata)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Start Menu")
+                .join("Programs")
+                .join("Startup");
+            let shortcut_path = startup_dir.join("Prism Downloader.url");
+
             if self.auto_start_on_login {
                 if let Ok(exe) = std::env::current_exe() {
-                    let quoted = format!("\"{}\"", exe.display());
-                    let _ = Command::new("reg")
-                        .args(["add", key, "/v", value_name, "/t", "REG_SZ", "/d", &quoted, "/f"])
-                        .output();
+                    let _ = fs::create_dir_all(&startup_dir);
+                    let exe_path = exe.to_string_lossy();
+                    let file_url = format!("file:///{}", exe_path.replace('\\', "/"));
+                    let contents = format!(
+                        "[InternetShortcut]\r\nURL={file_url}\r\nIconIndex=0\r\nIconFile={exe_path}\r\n"
+                    );
+                    let _ = fs::write(&shortcut_path, contents);
                 }
             } else {
-                let _ = Command::new("reg")
-                    .args(["delete", key, "/v", value_name, "/f"])
-                    .output();
+                let _ = fs::remove_file(&shortcut_path);
             }
         }
     }

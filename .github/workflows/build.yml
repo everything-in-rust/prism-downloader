@@ -64,6 +64,14 @@ jobs:
           cp "${{ matrix.app_bin }}" dist/
           cp -r extension dist/
           cp README.md LICENSE dist/
+          (
+            cd dist
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "$(basename "${{ matrix.cli_bin }}")" "$(basename "${{ matrix.app_bin }}")" > SHA256SUMS.txt
+            else
+              shasum -a 256 "$(basename "${{ matrix.cli_bin }}")" "$(basename "${{ matrix.app_bin }}")" > SHA256SUMS.txt
+            fi
+          )
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
@@ -84,16 +92,19 @@ jobs:
         with:
           path: artifacts
 
-      - name: Zip artifacts
+      - name: Zip artifacts and generate checksums
         run: |
           mkdir -p release-assets
           for dir in artifacts/*; do
             name=$(basename "$dir")
             (cd "$dir" && zip -r "../../release-assets/${name}.zip" .)
           done
+          (cd release-assets && sha256sum *.zip > SHA256SUMS.txt)
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: release-assets/*.zip
+          files: |
+            release-assets/*.zip
+            release-assets/SHA256SUMS.txt
           generate_release_notes: true
