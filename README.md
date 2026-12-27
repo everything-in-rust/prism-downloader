@@ -13,13 +13,15 @@
 
 ## Install (No Rust Required!)
 
-Regular users **do not** need to install Rust. Grab the prebuilt installer for your OS from the [**Releases**](https://github.com/everything-in-rust/prism-downloader/releases) page (or latest [**Actions**](https://github.com/everything-in-rust/prism-downloader/actions) build artifacts):
+Regular users **do not** need to install Rust. Download directly from the latest release (verify integrity with [`SHA256SUMS.txt`](https://github.com/everything-in-rust/prism-downloader/releases/latest/download/SHA256SUMS.txt)):
 
-| Platform | Download | How to install |
+| Platform | Direct Download | How to install |
 | --- | --- | --- |
-| **Windows (x64)** | `prism-downloader-setup-windows-x64.exe` | Run the setup wizard — extracts files, creates optional Desktop & startup shortcuts, and launches Prism. |
-| **macOS (Apple Silicon)** | `prism-downloader-macos-arm64.dmg` | Open the `.dmg` and drag **Prism Downloader** into **Applications**. |
-| **Linux (x64)** | `prism-downloader-linux-x64.zip` | Unzip and run `./install.sh` — installs binaries, icon, app menu entry, and Desktop shortcut. |
+| **Windows (x64)** | [**prism-downloader-windows-x64.zip**](https://github.com/everything-in-rust/prism-downloader/releases/latest/download/prism-downloader-windows-x64.zip) | Unzip and run `prism-downloader-setup-windows-x64.exe` (or run `prism-app.exe` directly). |
+| **macOS (Apple Silicon)** | [**prism-downloader-macos-arm64.zip**](https://github.com/everything-in-rust/prism-downloader/releases/latest/download/prism-downloader-macos-arm64.zip) | Unzip, open `prism-downloader-macos-arm64.dmg`, and drag **Prism Downloader** into **Applications**. |
+| **Linux (x64)** | [**prism-downloader-linux-x64.zip**](https://github.com/everything-in-rust/prism-downloader/releases/latest/download/prism-downloader-linux-x64.zip) | Unzip and run `./install.sh` — installs binaries, icon, app menu entry, and Desktop shortcut. |
+
+*Looking for unreleased dev builds? Grab them from the latest green run in [**GitHub Actions**](https://github.com/everything-in-rust/prism-downloader/actions).*
 
 > **First run note:** Because builds are currently unsigned, Windows SmartScreen or macOS Gatekeeper may show a warning on first launch. Click **More info → Run anyway** (Windows) or **Right-click → Open** (macOS). Checksums are published in `SHA256SUMS.txt` on every release.
 
