@@ -1,55 +1,80 @@
-# Prism Downloader
+<p align="center">
+  <img src="crates/prism-app/assets/prism.png" alt="Prism Downloader logo" width="112" />
+</p>
 
-A fast, lightweight, open-source download manager and archive extractor written in **Rust**.
+<h1 align="center">Prism Downloader</h1>
 
-## Features (v0.1 Foundation)
-- **Multi-connection segmented downloads** using HTTP `Range` requests (`tokio` + `reqwest`)
-- **Zero-merge positioned writes**: preallocates the destination file and writes chunks directly to their final offsets (no slow post-download part merging)
-- **Crash-safe resume**: tracks per-chunk progress in a `.prism.json` sidecar file
-- **Graceful fallback**: automatically uses single-stream download if a server doesn't support byte ranges or `Content-Length`
-- **Fast archive extraction**: multi-threaded ZIP extraction with zip-slip path safety checks
-- **Optional SHA-256 verification** after download
+<p align="center">
+  Fast, lightweight, open-source IDM alternative written in <strong>Rust</strong>.<br />
+  Multi-connection segmented downloads, parallel ZIP extraction, system tray autopilot, and a Manifest V3 browser extension.
+</p>
 
-## Roadmap
-- [x] `prism-core`: async segmented downloader + resumable state + ZIP extractor
-- [x] `prism-cli`: command-line interface with live progress bars
-- [x] `prism-app`: native Rust desktop GUI (`egui`/`eframe`) + local HTTP bridge (`127.0.0.1:41920`)
-- [x] `extension/`: Manifest V3 browser extension (Chrome/Edge/Brave) with auto-intercept & popup UI
-- [ ] Dynamic work-stealing (split slowest remaining chunk when a worker finishes early)
-- [ ] `.7z` and `.tar.zst` streaming extraction
+---
 
-## Prerequisites
-Install Rust via [rustup.rs](https://rustup.rs/), then:
+## Install (No Rust Required!)
 
-```bash
-cargo build --release
-```
+Regular users **do not** need to install Rust. Grab the prebuilt installer for your OS from the [**Releases**](https://github.com/everything-in-rust/prism-downloader/releases) page (or latest [**Actions**](https://github.com/everything-in-rust/prism-downloader/actions) build artifacts):
 
-## Usage
+| Platform | Download | How to install |
+| --- | --- | --- |
+| **Windows (x64)** | `prism-downloader-setup-windows-x64.exe` | Run the setup wizard — extracts files, creates optional Desktop & startup shortcuts, and launches Prism. |
+| **macOS (Apple Silicon)** | `prism-downloader-macos-arm64.dmg` | Open the `.dmg` and drag **Prism Downloader** into **Applications**. |
+| **Linux (x64)** | `prism-downloader-linux-x64.zip` | Unzip and run `./install.sh` — installs binaries, icon, app menu entry, and Desktop shortcut. |
 
-### Desktop App (with browser extension bridge)
-```bash
-cargo run --release -p prism-app
-```
-This launches the native desktop GUI and starts the local bridge on `http://127.0.0.1:41920`.
+> **First run note:** Because builds are currently unsigned, Windows SmartScreen or macOS Gatekeeper may show a warning on first launch. Click **More info → Run anyway** (Windows) or **Right-click → Open** (macOS). Checksums are published in `SHA256SUMS.txt` on every release.
 
 ### Browser Extension (Chrome / Edge / Brave)
 1. Open `chrome://extensions` (or `edge://extensions`).
 2. Enable **Developer mode**.
-3. Click **Load unpacked** and select the `extension/` folder.
-4. Keep `prism-app` running—browser downloads will automatically hand off to Prism (and gracefully fall back to the browser when `prism-app` is closed).
+3. Click **Load unpacked** and select the `extension/` folder included with Prism Downloader.
+4. A one-time setup tab opens automatically—pick your minimum download size, chunk count, and file types, then click **Enable Autopilot**.
 
-### CLI
+---
+
+## Features
+- **One-time setup → Autopilot:** Configure once, then close the window—Prism stays quietly in the **system tray** (Windows, macOS, Linux) and catches matching browser downloads automatically.
+- **Multi-connection segmented downloads:** Splits files via HTTP `Range` requests (`tokio` + `reqwest`) with graceful single-stream fallback.
+- **Zero-merge positioned writes:** Preallocates the destination file and writes chunks directly to their final offsets—no slow post-download part merging.
+- **Crash-safe resume:** Tracks per-chunk progress in a `.prism.json` sidecar file.
+- **Parallel ZIP extraction:** Multi-threaded extraction via `rayon` with zip-slip path safety checks.
+- **Optional SHA-256 verification:** Built into `prism-core` and `prism-cli`.
+
+---
+
+## Roadmap
+- [x] `prism-core`: async segmented downloader + resumable state + parallel ZIP extractor
+- [x] `prism-cli`: command-line interface with live progress bars
+- [x] `prism-app`: native Rust desktop GUI (`egui`/`eframe`), system tray, cross-OS autostart & Desktop shortcuts, local bridge (`127.0.0.1:41920`)
+- [x] `extension/`: Manifest V3 browser extension with one-time rule setup & live popup
+- [x] Cross-OS installers via GitHub Actions (Windows `.exe`, macOS `.dmg`, Linux `install.sh`)
+- [ ] Dynamic work-stealing (split slowest remaining chunk when a worker finishes early)
+- [ ] `.7z` and `.tar.zst` streaming extraction
+
+---
+
+## CLI Usage
 ```bash
 # Multi-connection download (default: 8 connections)
-cargo run --release -p prism-cli -- download https://example.com/large-file.zip -j 8
+prism download https://example.com/large-file.zip -j 8
 
 # Download and automatically extract ZIP after completion
-cargo run --release -p prism-cli -- download https://example.com/archive.zip --extract
+prism download https://example.com/archive.zip --extract
 
 # Extract an existing ZIP archive fast
-cargo run --release -p prism-cli -- extract ./archive.zip -o ./out
+prism extract ./archive.zip -o ./out
 ```
+
+---
+
+## Build from Source (Developers Only)
+Only needed if you want to compile Prism yourself. Install Rust via [rustup.rs](https://rustup.rs/), then:
+
+```bash
+cargo build --release --workspace
+cargo run --release -p prism-app
+```
+
+---
 
 ## Privacy
 Prism Downloader collects **zero telemetry, analytics, or personal data** and communicates only with download hosts you choose and your local bridge (`127.0.0.1:41920`). See the full [Privacy Policy](PRIVACY.md).
