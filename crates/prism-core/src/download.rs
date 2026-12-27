@@ -19,7 +19,7 @@ use crate::state::DownloadState;
 /// Callback used by CLI or GUI frontends to display progress.
 pub type ProgressCallback = Arc<dyn Fn(u64, Option<u64>) + Send + Sync>;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct DownloadOptions {
     pub url: String,
     pub output_path: Option<PathBuf>,
@@ -28,6 +28,20 @@ pub struct DownloadOptions {
     pub max_retries: usize,
     pub expected_sha256: Option<String>,
     pub progress: Option<ProgressCallback>,
+}
+
+impl std::fmt::Debug for DownloadOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DownloadOptions")
+            .field("url", &self.url)
+            .field("output_path", &self.output_path)
+            .field("connections", &self.connections)
+            .field("min_segment_size", &self.min_segment_size)
+            .field("max_retries", &self.max_retries)
+            .field("expected_sha256", &self.expected_sha256)
+            .field("progress", &self.progress.as_ref().map(|_| "<callback>"))
+            .finish()
+    }
 }
 
 impl DownloadOptions {
