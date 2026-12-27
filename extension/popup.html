@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Prism Downloader</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <polygon points="12,3 22,20 2,20" stroke="#22d3ee" stroke-width="2" stroke-linejoin="round" />
+        <line x1="12" y1="3" x2="12" y2="20" stroke="#7dd3fc" stroke-width="1.5" />
+      </svg>
+      <span>Prism</span>
+    </div>
+    <div class="status-pill" id="statusPill">
+      <span class="dot" id="statusDot"></span>
+      <span id="statusText">Offline</span>
+    </div>
+  </header>
+
+  <main>
+    <div class="autopilot-row">
+      <div>
+        <div class="row-title">Autopilot</div>
+        <div class="row-desc" id="autopilotDesc">Synced with Prism desktop</div>
+      </div>
+      <label class="switch" aria-label="Toggle browser autopilot">
+        <input type="checkbox" id="interceptToggle" />
+        <span class="slider"></span>
+      </label>
+    </div>
+
+    <div class="rules-bar">
+      <span id="ruleSummary" class="rule-summary">10 MB+ · 8 chunks</span>
+      <button type="button" id="openSetupBtn" class="link-btn">Rules</button>
+    </div>
+
+    <form id="addForm" class="add-form">
+      <input type="url" id="urlInput" placeholder="Paste download URL" required aria-label="Download URL" />
+      <button type="submit" id="sendBtn">Add</button>
+    </form>
+    <p id="feedback" class="feedback" role="status"></p>
+
+    <div class="section-divider"></div>
+    <div id="downloadList" class="download-list">
+      <div class="empty">Open Prism desktop to see active downloads.</div>
+    </div>
+  </main>
+
+  <script src="popup.js"></script>
+</body>
+</html>

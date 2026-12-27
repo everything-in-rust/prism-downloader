@@ -1,0 +1,19 @@
+[package]
+name = "prism-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Core segmented download and archive extraction engine for Prism Downloader."
+
+[dependencies]
+tokio.workspace = true
+reqwest.workspace = true
+futures-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+sha2.workspace = true
+hex.workspace = true
+zip.workspace = true
+rayon.workspace = true
+tracing.workspace = true

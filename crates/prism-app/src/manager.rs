@@ -1,0 +1,356 @@
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use prism_core::{download_file, extract_zip_parallel, DownloadOptions};
+use serde::Serialize;
+use tokio::runtime::Handle;
+
+use crate::config::AppConfig;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DownloadStatus {
+    Queued,
+    Downloading,
+    Extracting,
+    Completed,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DownloadEntry {
+    pub id: u64,
+    pub url: String,
+    pub filename: String,
+    pub output_path: PathBuf,
+    pub connections: usize,
+    pub auto_extract: bool,
+    pub downloaded_bytes: u64,
+    pub total_bytes: Option<u64>,
+    pub speed_bps: f64,
+    pub status: DownloadStatus,
+    pub used_segments: usize,
+    pub error: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct DownloadManager {
+    inner: Arc<Mutex<ManagerState>>,
+    rt: Handle,
+}
+
+struct ManagerState {
+    next_id: u64,
+    config: AppConfig,
+    entries: Vec<DownloadEntry>,
+}
+
+pub struct NewDownloadRequest {
+    pub url: String,
+    pub filename: Option<String>,
+    pub connections: Option<usize>,
+    pub auto_extract: Option<bool>,
+}
+
+impl DownloadManager {
+    pub fn new(rt: Handle, config: AppConfig) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(ManagerState {
+                next_id: 1,
+                config,
+                entries: Vec::new(),
+            })),
+            rt,
+        }
+    }
+
+    pub fn config(&self) -> AppConfig {
+        self.inner.lock().unwrap().config.clone()
+    }
+
+    pub fn update_config(&self, config: AppConfig) {
+        config.save();
+        config.apply_autostart();
+        self.inner.lock().unwrap().config = config;
+    }
+
+    pub fn snapshot(&self) -> Vec<DownloadEntry> {
+        let mut entries = self.inner.lock().unwrap().entries.clone();
+        entries.reverse();
+        entries
+    }
+
+    pub fn has_active(&self) -> bool {
+        self.inner.lock().unwrap().entries.iter().any(|e| {
+            matches!(
+                e.status,
+                DownloadStatus::Queued | DownloadStatus::Downloading | DownloadStatus::Extracting
+            )
+        })
+    }
+
+    pub fn enqueue(&self, req: NewDownloadRequest) -> DownloadEntry {
+        let url = req.url.trim().to_string();
+
+        let (entry, output_path, connections, auto_extract) = {
+            let mut state = self.inner.lock().unwrap();
+            let id = state.next_id;
+            state.next_id += 1;
+
+            let connections = req.connections.unwrap_or(state.config.connections).clamp(1, 16);
+            let auto_extract = req.auto_extract.unwrap_or(state.config.auto_extract_zip);
+
+            let filename = req
+                .filename
+                .as_deref()
+                .and_then(|s| Path::new(s).file_name())
+                .map(|s| s.to_string_lossy().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| guess_filename_from_url(&url));
+
+            let output_path = state.config.download_dir.join(&filename);
+            let entry = DownloadEntry {
+                id,
+                url: url.clone(),
+                filename,
+                output_path: output_path.clone(),
+                connections,
+                auto_extract,
+                downloaded_bytes: 0,
+                total_bytes: None,
+                speed_bps: 0.0,
+                status: DownloadStatus::Queued,
+                used_segments: connections,
+                error: None,
+            };
+            state.entries.push(entry.clone());
+            (entry, output_path, connections, auto_extract)
+        };
+
+        self.spawn_worker(entry.id, url, output_path, connections, auto_extract);
+        entry
+    }
+
+    pub fn retry(&self, id: u64) {
+        let task = {
+            let mut state = self.inner.lock().unwrap();
+            if let Some(entry) = state.entries.iter_mut().find(|e| e.id == id) {
+                entry.status = DownloadStatus::Queued;
+                entry.error = None;
+                entry.speed_bps = 0.0;
+                Some((
+                    entry.url.clone(),
+                    entry.output_path.clone(),
+                    entry.connections,
+                    entry.auto_extract,
+                ))
+            } else {
+                None
+            }
+        };
+
+        if let Some((url, output_path, connections, auto_extract)) = task {
+            self.spawn_worker(id, url, output_path, connections, auto_extract);
+        }
+    }
+
+    pub fn extract_now(&self, id: u64) {
+        let path_opt = {
+            let mut state = self.inner.lock().unwrap();
+            if let Some(entry) = state.entries.iter_mut().find(|e| e.id == id) {
+                if matches!(entry.status, DownloadStatus::Completed | DownloadStatus::Failed) {
+                    entry.status = DownloadStatus::Extracting;
+                    entry.error = None;
+                    Some(entry.output_path.clone())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+
+        if let Some(path) = path_opt {
+            let inner = self.inner.clone();
+            self.rt.spawn_blocking(move || {
+                let dest = extract_dest_for(&path);
+                let result = extract_zip_parallel(&path, &dest);
+                let mut state = inner.lock().unwrap();
+                if let Some(entry) = state.entries.iter_mut().find(|e| e.id == id) {
+                    match result {
+                        Ok(_) => {
+                            entry.status = DownloadStatus::Completed;
+                            entry.error = None;
+                        }
+                        Err(err) => {
+                            entry.status = DownloadStatus::Failed;
+                            entry.error = Some(format!("Extraction failed: {err}"));
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    pub fn clear_completed(&self) {
+        self.inner
+            .lock()
+            .unwrap()
+            .entries
+            .retain(|e| e.status != DownloadStatus::Completed);
+    }
+
+    pub fn remove(&self, id: u64) {
+        self.inner.lock().unwrap().entries.retain(|e| e.id != id);
+    }
+
+    pub fn open_folder(&self, path: &Path) {
+        let folder = if path.is_dir() {
+            path
+        } else {
+            path.parent().unwrap_or(path)
+        };
+        #[cfg(windows)]
+        {
+            let _ = Command::new("explorer").arg(folder).spawn();
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = Command::new("open").arg(folder).spawn();
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            let _ = Command::new("xdg-open").arg(folder).spawn();
+        }
+    }
+
+    fn spawn_worker(
+        &self,
+        id: u64,
+        url: String,
+        output_path: PathBuf,
+        connections: usize,
+        auto_extract: bool,
+    ) {
+        let inner = self.inner.clone();
+        self.rt.spawn(async move {
+            {
+                let mut state = inner.lock().unwrap();
+                if let Some(entry) = state.entries.iter_mut().find(|e| e.id == id) {
+                    entry.status = DownloadStatus::Downloading;
+                }
+            }
+
+            let speed_tracker = Arc::new(Mutex::new((Instant::now(), 0u64, 0.0f64)));
+            let inner_cb = inner.clone();
+            let progress = Arc::new(move |done: u64, total: Option<u64>| {
+                let speed_bps = {
+                    let mut tr = speed_tracker.lock().unwrap();
+                    let dt = tr.0.elapsed().as_secs_f64();
+                    if dt >= 0.25 {
+                        let inst = done.saturating_sub(tr.1) as f64 / dt;
+                        tr.2 = if tr.2 == 0.0 {
+                            inst
+                        } else {
+                            tr.2 * 0.65 + inst * 0.35
+                        };
+                        tr.0 = Instant::now();
+                        tr.1 = done;
+                    }
+                    tr.2
+                };
+
+                let mut state = inner_cb.lock().unwrap();
+                if let Some(entry) = state.entries.iter_mut().find(|e| e.id == id) {
+                    entry.downloaded_bytes = done;
+                    entry.total_bytes = total;
+                    entry.speed_bps = speed_bps;
+                }
+            });
+
+            let mut opts = DownloadOptions::new(url);
+            opts.output_path = Some(output_path.clone());
+            opts.connections = connections;
+            opts.progress = Some(progress);
+
+            match download_file(opts).await {
+                Ok(res) => {
+                    let is_zip = res
+                        .output_path
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .map(|s| s.eq_ignore_ascii_case("zip"))
+                        .unwrap_or(false);
+
+                    {
+                        let mut state = inner.lock().unwrap();
+                        if let Some(entry) = state.entries.iter_mut().find(|e| e.id == id) {
+                            entry.output_path = res.output_path.clone();
+                            entry.downloaded_bytes = res.bytes_written;
+                            entry.total_bytes = Some(res.bytes_written);
+                            entry.used_segments = res.used_segments;
+                            entry.speed_bps = 0.0;
+                            entry.status = if auto_extract && is_zip {
+                                DownloadStatus::Extracting
+                            } else {
+                                DownloadStatus::Completed
+                            };
+                        }
+                    }
+
+                    if auto_extract && is_zip {
+                        let zip_path = res.output_path;
+                        let dest = extract_dest_for(&zip_path);
+                        let extract_res = tokio::task::spawn_blocking(move || {
+                            extract_zip_parallel(&zip_path, &dest)
+                        })
+                        .await;
+
+                        let mut state = inner.lock().unwrap();
+                        if let Some(entry) = state.entries.iter_mut().find(|e| e.id == id) {
+                            match extract_res {
+                                Ok(Ok(_)) => entry.status = DownloadStatus::Completed,
+                                Ok(Err(e)) => {
+                                    entry.status = DownloadStatus::Failed;
+                                    entry.error = Some(format!("Extraction failed: {e}"));
+                                }
+                                Err(e) => {
+                                    entry.status = DownloadStatus::Failed;
+                                    entry.error = Some(format!("Extraction task panicked: {e}"));
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    let mut state = inner.lock().unwrap();
+                    if let Some(entry) = state.entries.iter_mut().find(|e| e.id == id) {
+                        entry.status = DownloadStatus::Failed;
+                        entry.speed_bps = 0.0;
+                        entry.error = Some(err.to_string());
+                    }
+                }
+            }
+        });
+    }
+}
+
+fn guess_filename_from_url(url: &str) -> String {
+    let clean = url.split('?').next().unwrap_or(url);
+    let name = clean.rsplit('/').next().unwrap_or("download.bin");
+    if name.is_empty() {
+        "download.bin".to_string()
+    } else {
+        name.to_string()
+    }
+}
+
+fn extract_dest_for(archive_path: &Path) -> PathBuf {
+    let stem = archive_path
+        .file_stem()
+        .unwrap_or_default()
+        .to_os_string();
+    archive_path.with_file_name(stem)
+}

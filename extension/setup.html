@@ -1,0 +1,110 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Prism Downloader Setup</title>
+  <link rel="stylesheet" href="setup.css" />
+</head>
+<body>
+  <main class="shell">
+    <section class="panel" id="setupPanel">
+      <div class="brand-row">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <polygon points="12,3 22,20 2,20" stroke="#22d3ee" stroke-width="2" stroke-linejoin="round" />
+          <line x1="12" y1="3" x2="12" y2="20" stroke="#7dd3fc" stroke-width="1.5" />
+        </svg>
+        <h1>Set up Prism once</h1>
+      </div>
+      <p class="subtitle">
+        Pick when Prism should take over browser downloads. After this, matching files download in parallel chunks on autopilot.
+      </p>
+
+      <form id="setupForm">
+        <div class="field-group">
+          <label for="minSizeSelect" class="field-label">Minimum download size</label>
+          <p class="field-hint">Smaller files stay in your browser so tiny saves stay instant.</p>
+          <div class="size-row">
+            <select id="minSizeSelect">
+              <option value="0">All sizes (0 MB+)</option>
+              <option value="5">5 MB or larger</option>
+              <option value="10" selected>10 MB or larger</option>
+              <option value="25">25 MB or larger</option>
+              <option value="50">50 MB or larger</option>
+              <option value="100">100 MB or larger</option>
+              <option value="custom">Custom...</option>
+            </select>
+            <div class="custom-wrap hidden" id="customWrap">
+              <input type="number" id="customSizeInput" min="1" max="10000" value="10" aria-label="Custom minimum size in MB" />
+              <span>MB</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="field-group">
+          <label for="connectionsSelect" class="field-label">Parallel chunks per download</label>
+          <p class="field-hint">More streams help on large files and fast connections.</p>
+          <select id="connectionsSelect">
+            <option value="4">4 chunks</option>
+            <option value="8" selected>8 chunks (recommended)</option>
+            <option value="12">12 chunks</option>
+            <option value="16">16 chunks</option>
+          </select>
+        </div>
+
+        <div class="field-group">
+          <span class="field-label">File types to accelerate</span>
+          <label class="check-row">
+            <input type="checkbox" id="allTypesCheck" checked />
+            <span>All file types</span>
+          </label>
+          <div class="type-grid hidden" id="typeGrid">
+            <label class="check-row">
+              <input type="checkbox" data-type="archives" checked />
+              <span>Archives (.zip, .rar, .7z, .tar)</span>
+            </label>
+            <label class="check-row">
+              <input type="checkbox" data-type="installers" checked />
+              <span>Installers (.exe, .msi, .dmg, .AppImage)</span>
+            </label>
+            <label class="check-row">
+              <input type="checkbox" data-type="media" checked />
+              <span>Video &amp; audio (.mp4, .mkv, .mov, .mp3)</span>
+            </label>
+            <label class="check-row">
+              <input type="checkbox" data-type="images" checked />
+              <span>Disk images (.iso, .img)</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="field-group borderless">
+          <label class="check-row">
+            <input type="checkbox" id="autoExtractCheck" checked />
+            <span>Auto-extract ZIP archives after downloading</span>
+          </label>
+        </div>
+
+        <button type="submit" class="primary-btn">Enable Autopilot</button>
+      </form>
+
+      <div class="bridge-line" id="bridgeLine">Checking Prism desktop connection...</div>
+    </section>
+
+    <section class="panel hidden" id="donePanel">
+      <div class="brand-row">
+        <span class="ok-dot"></span>
+        <h1>Autopilot is active</h1>
+      </div>
+      <p class="subtitle" id="summaryText">
+        Prism will automatically catch matching downloads and pull them in parallel chunks.
+      </p>
+      <div class="done-actions">
+        <button type="button" class="secondary-btn" id="editRulesBtn">Edit rules</button>
+      </div>
+    </section>
+  </main>
+
+  <script src="setup.js"></script>
+</body>
+</html>

@@ -1,0 +1,5 @@
+/target
+*.prism.json
+*.part
+.DS_Store
+Thumbs.db

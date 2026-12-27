@@ -1,0 +1,184 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use serde::Deserialize;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tracing::{info, warn};
+
+use crate::manager::{DownloadManager, NewDownloadRequest};
+
+pub const BRIDGE_ADDR: &str = "127.0.0.1:41920";
+
+#[derive(Debug, Deserialize)]
+struct ApiAddRequest {
+    url: String,
+    filename: Option<String>,
+    connections: Option<usize>,
+    auto_extract: Option<bool>,
+}
+
+/// Starts the localhost HTTP/JSON bridge used by the Manifest V3 browser extension.
+pub fn spawn_bridge(manager: DownloadManager, rt: &tokio::runtime::Handle, online: Arc<AtomicBool>) {
+    rt.spawn(async move {
+        let listener = match TcpListener::bind(BRIDGE_ADDR).await {
+            Ok(l) => {
+                online.store(true, Ordering::Relaxed);
+                info!("Browser extension bridge listening on http://{BRIDGE_ADDR}");
+                l
+            }
+            Err(err) => {
+                online.store(false, Ordering::Relaxed);
+                warn!("Failed to bind browser bridge on {BRIDGE_ADDR}: {err}");
+                return;
+            }
+        };
+
+        loop {
+            match listener.accept().await {
+                Ok((stream, _addr)) => {
+                    let mgr = manager.clone();
+                    tokio::spawn(async move {
+                        let _ = handle_connection(stream, mgr).await;
+                    });
+                }
+                Err(err) => {
+                    warn!("Bridge accept error: {err}");
+                }
+            }
+        }
+    });
+}
+
+async fn handle_connection(mut stream: TcpStream, manager: DownloadManager) -> std::io::Result<()> {
+    let mut buf = Vec::with_capacity(4096);
+    let mut temp = [0u8; 2048];
+    let header_end;
+
+    loop {
+        let n = stream.read(&mut temp).await?;
+        if n == 0 {
+            return Ok(());
+        }
+        buf.extend_from_slice(&temp[..n]);
+        if let Some(pos) = find_header_end(&buf) {
+            header_end = pos;
+            break;
+        }
+        if buf.len() > 64 * 1024 {
+            send_json(&mut stream, 431, "Request Header Fields Too Large", r#"{"error":"headers too large"}"#).await?;
+            return Ok(());
+        }
+    }
+
+    let header_str = String::from_utf8_lossy(&buf[..header_end]);
+    let mut lines = header_str.lines();
+    let request_line = lines.next().unwrap_or("");
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let path = parts.next().unwrap_or("");
+
+    let content_length = lines
+        .find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                v.trim().parse::<usize>().ok()
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0);
+
+    let body_start = header_end + 4;
+    while buf.len() < body_start + content_length {
+        let n = stream.read(&mut temp).await?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&temp[..n]);
+    }
+    let body = &buf[body_start..buf.len().min(body_start + content_length)];
+
+    match (method, path) {
+        ("OPTIONS", _) => {
+            let resp = "HTTP/1.1 204 No Content\r\n\
+                        Access-Control-Allow-Origin: *\r\n\
+                        Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
+                        Access-Control-Allow-Headers: Content-Type\r\n\
+                        Content-Length: 0\r\n\
+                        Connection: close\r\n\r\n";
+            stream.write_all(resp.as_bytes()).await?;
+        }
+        ("GET", "/api/health") => {
+            let cfg = manager.config();
+            let json = serde_json::json!({
+                "ok": true,
+                "app": "prism-downloader",
+                "version": "0.1.0",
+                "autopilot_enabled": cfg.autopilot_enabled,
+                "connections": cfg.connections,
+                "auto_extract_zip": cfg.auto_extract_zip,
+            })
+            .to_string();
+            send_json(&mut stream, 200, "OK", &json).await?;
+        }
+        ("GET", "/api/config") => {
+            let cfg = manager.config();
+            let json = serde_json::to_string(&cfg).unwrap_or_else(|_| "{}".into());
+            send_json(&mut stream, 200, "OK", &json).await?;
+        }
+        ("GET", "/api/downloads") => {
+            let items = manager.snapshot();
+            let json = serde_json::to_string(&items).unwrap_or_else(|_| "[]".into());
+            send_json(&mut stream, 200, "OK", &json).await?;
+        }
+        ("POST", "/api/downloads") => match serde_json::from_slice::<ApiAddRequest>(body) {
+            Ok(req) if req.url.starts_with("http://") || req.url.starts_with("https://") => {
+                let entry = manager.enqueue(NewDownloadRequest {
+                    url: req.url,
+                    filename: req.filename,
+                    connections: req.connections,
+                    auto_extract: req.auto_extract,
+                });
+                let json = serde_json::to_string(&entry).unwrap_or_else(|_| "{}".into());
+                send_json(&mut stream, 201, "Created", &json).await?;
+            }
+            Ok(_) => {
+                send_json(&mut stream, 400, "Bad Request", r#"{"error":"invalid URL scheme"}"#)
+                    .await?;
+            }
+            Err(err) => {
+                let msg = serde_json::json!({ "error": err.to_string() }).to_string();
+                send_json(&mut stream, 400, "Bad Request", &msg).await?;
+            }
+        },
+        _ => {
+            send_json(&mut stream, 404, "Not Found", r#"{"error":"not found"}"#).await?;
+        }
+    }
+
+    Ok(())
+}
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+async fn send_json(
+    stream: &mut TcpStream,
+    code: u16,
+    reason: &str,
+    body: &str,
+) -> std::io::Result<()> {
+    let header = format!(
+        "HTTP/1.1 {code} {reason}\r\n\
+         Content-Type: application/json\r\n\
+         Access-Control-Allow-Origin: *\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(header.as_bytes()).await?;
+    stream.write_all(body.as_bytes()).await?;
+    Ok(())
+}

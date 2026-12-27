@@ -1,0 +1,20 @@
+[package]
+name = "prism-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Native desktop GUI and browser extension bridge for Prism Downloader."
+
+[[bin]]
+name = "prism-app"
+path = "src/main.rs"
+
+[dependencies]
+prism-core = { path = "../prism-core" }
+eframe = "0.29"
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

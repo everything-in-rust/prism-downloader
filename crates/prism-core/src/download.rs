@@ -1,0 +1,559 @@
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures_util::StreamExt;
+use reqwest::header::{ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, ETAG, RANGE};
+use reqwest::{Client, StatusCode};
+use sha2::{Digest, Sha256};
+use tokio::sync::Mutex;
+use tokio::task::JoinSet;
+use tracing::{debug, info, warn};
+
+use crate::error::{PrismError, Result};
+use crate::state::DownloadState;
+
+/// Callback used by CLI or GUI frontends to display progress.
+pub type ProgressCallback = Arc<dyn Fn(u64, Option<u64>) + Send + Sync>;
+
+#[derive(Debug, Clone)]
+pub struct DownloadOptions {
+    pub url: String,
+    pub output_path: Option<PathBuf>,
+    pub connections: usize,
+    pub min_segment_size: u64,
+    pub max_retries: usize,
+    pub expected_sha256: Option<String>,
+    pub progress: Option<ProgressCallback>,
+}
+
+impl DownloadOptions {
+    pub fn new(url: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            output_path: None,
+            connections: 8,
+            min_segment_size: 1024 * 1024, // 1 MiB minimum per segment
+            max_retries: 4,
+            expected_sha256: None,
+            progress: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DownloadResult {
+    pub output_path: PathBuf,
+    pub bytes_written: u64,
+    pub used_segments: usize,
+    pub sha256: Option<String>,
+}
+
+#[derive(Debug)]
+struct RemoteMeta {
+    total_size: Option<u64>,
+    supports_ranges: bool,
+    etag: Option<String>,
+    suggested_filename: Option<String>,
+}
+
+pub async fn download_file(opts: DownloadOptions) -> Result<DownloadResult> {
+    if opts.connections == 0 {
+        return Err(PrismError::InvalidConfig(
+            "connections must be at least 1".into(),
+        ));
+    }
+
+    let client = Client::builder()
+        .user_agent(concat!("PrismDownloader/", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(Duration::from_secs(20))
+        .build()?;
+
+    let meta = probe_remote(&client, &opts.url).await?;
+    let output_path = resolve_output_path(&opts.url, opts.output_path.as_deref(), &meta);
+
+    if let Some(parent) = output_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+
+    let (bytes_written, used_segments) = match meta.total_size {
+        Some(total_size)
+            if meta.supports_ranges
+                && opts.connections > 1
+                && total_size >= opts.min_segment_size * 2 =>
+        {
+            let max_segments = (total_size / opts.min_segment_size).max(1) as usize;
+            let connections = opts.connections.min(max_segments);
+            info!(
+                url = %opts.url,
+                total_size,
+                connections,
+                "Starting segmented download"
+            );
+            download_segmented(
+                &client,
+                &opts,
+                &output_path,
+                total_size,
+                connections,
+                meta.etag,
+            )
+            .await?;
+            (total_size, connections)
+        }
+        total_size => {
+            info!(
+                url = %opts.url,
+                ?total_size,
+                "Server does not support segmented ranges; using single-stream download"
+            );
+            let written = download_single(&client, &opts, &output_path, total_size).await?;
+            (written, 1)
+        }
+    };
+
+    let sha256 = if let Some(expected) = opts.expected_sha256.as_deref() {
+        let path_clone = output_path.clone();
+        let actual = tokio::task::spawn_blocking(move || compute_sha256(&path_clone))
+            .await
+            .map_err(|e| io::Error::new(io::ErrorKind::Other, e))??;
+        let expected_norm = expected.trim().to_ascii_lowercase();
+        if actual != expected_norm {
+            return Err(PrismError::ChecksumMismatch {
+                path: output_path,
+                expected: expected_norm,
+                actual,
+            });
+        }
+        Some(actual)
+    } else {
+        None
+    };
+
+    Ok(DownloadResult {
+        output_path,
+        bytes_written,
+        used_segments,
+        sha256,
+    })
+}
+
+async fn probe_remote(client: &Client, url: &str) -> Result<RemoteMeta> {
+    let resp = client.head(url).send().await;
+    let resp = match resp {
+        Ok(r) if r.status().is_success() => r,
+        _ => {
+            // Some servers reject HEAD; fall back to a 1-byte ranged GET probe.
+            let r = client.get(url).header(RANGE, "bytes=0-0").send().await?;
+            if !(r.status().is_success() || r.status() == StatusCode::PARTIAL_CONTENT) {
+                return Err(PrismError::UnexpectedStatus {
+                    status: r.status().as_u16(),
+                    url: url.to_string(),
+                });
+            }
+            r
+        }
+    };
+
+    let headers = resp.headers();
+    let supports_ranges = resp.status() == StatusCode::PARTIAL_CONTENT
+        || headers
+            .get(ACCEPT_RANGES)
+            .and_then(|v| v.to_str().ok())
+            .map(|v| v.eq_ignore_ascii_case("bytes"))
+            .unwrap_or(false);
+
+    let total_size = if let Some(content_range) = headers
+        .get(reqwest::header::CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+    {
+        content_range
+            .split('/')
+            .nth(1)
+            .and_then(|s| s.parse::<u64>().ok())
+    } else {
+        headers
+            .get(CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok())
+    };
+
+    let etag = headers
+        .get(ETAG)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+
+    let suggested_filename = headers
+        .get(CONTENT_DISPOSITION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_content_disposition_filename);
+
+    Ok(RemoteMeta {
+        total_size,
+        supports_ranges,
+        etag,
+        suggested_filename,
+    })
+}
+
+fn parse_content_disposition_filename(header: &str) -> Option<String> {
+    for part in header.split(';') {
+        let trimmed = part.trim();
+        if let Some(val) = trimmed.strip_prefix("filename=") {
+            let cleaned = val.trim_matches('"').trim();
+            if !cleaned.is_empty() {
+                return Some(cleaned.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn resolve_output_path(url: &str, requested: Option<&Path>, meta: &RemoteMeta) -> PathBuf {
+    if let Some(path) = requested {
+        return path.to_path_buf();
+    }
+
+    if let Some(name) = meta.suggested_filename.as_deref() {
+        if let Some(base) = Path::new(name).file_name() {
+            return PathBuf::from(base);
+        }
+    }
+
+    let without_query = url.split('?').next().unwrap_or(url);
+    let candidate = without_query.rsplit('/').next().unwrap_or("download.bin");
+    if candidate.is_empty() {
+        PathBuf::from("download.bin")
+    } else {
+        PathBuf::from(candidate)
+    }
+}
+
+async fn download_segmented(
+    client: &Client,
+    opts: &DownloadOptions,
+    output_path: &Path,
+    total_size: u64,
+    connections: usize,
+    etag: Option<String>,
+) -> Result<()> {
+    let part_path = DownloadState::part_path(output_path);
+    let sidecar_path = DownloadState::sidecar_path(output_path);
+
+    let loaded_state = if part_path.exists() {
+        DownloadState::load(&sidecar_path).ok().flatten()
+    } else {
+        None
+    };
+
+    let state = match loaded_state {
+        Some(s)
+            if s.url == opts.url
+                && s.total_size == total_size
+                && (s.etag.is_none() || etag.is_none() || s.etag == etag) =>
+        {
+            info!(
+                downloaded = s.total_downloaded(),
+                total_size,
+                "Resuming existing segmented download"
+            );
+            s
+        }
+        _ => {
+            // Preallocate the destination .part file once to avoid fragmentation and merging.
+            let file = File::create(&part_path)?;
+            file.set_len(total_size)?;
+            let fresh = DownloadState::new(
+                opts.url.clone(),
+                output_path.to_path_buf(),
+                total_size,
+                connections,
+                etag,
+            );
+            fresh.save_atomic(&sidecar_path)?;
+            fresh
+        }
+    };
+
+    let downloaded_counter = Arc::new(AtomicU64::new(state.total_downloaded()));
+    let shared_state = Arc::new(Mutex::new(state.clone()));
+
+    if let Some(cb) = &opts.progress {
+        cb(downloaded_counter.load(Ordering::Relaxed), Some(total_size));
+    }
+
+    let mut set = JoinSet::new();
+
+    for seg in state.segments {
+        if seg.is_complete() {
+            continue;
+        }
+        let client = client.clone();
+        let url = opts.url.clone();
+        let part_path = part_path.clone();
+        let sidecar_path = sidecar_path.clone();
+        let shared_state = shared_state.clone();
+        let counter = downloaded_counter.clone();
+        let progress = opts.progress.clone();
+        let max_retries = opts.max_retries;
+
+        set.spawn(async move {
+            download_segment(
+                client,
+                url,
+                part_path,
+                sidecar_path,
+                shared_state,
+                counter,
+                progress,
+                total_size,
+                seg.id,
+                seg.start,
+                seg.end,
+                seg.downloaded,
+                max_retries,
+            )
+            .await
+        });
+    }
+
+    while let Some(res) = set.join_next().await {
+        match res {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                set.abort_all();
+                return Err(e);
+            }
+            Err(join_err) => {
+                set.abort_all();
+                return Err(PrismError::Io(io::Error::new(
+                    io::ErrorKind::Other,
+                    join_err,
+                )));
+            }
+        }
+    }
+
+    // Rename completed .part file atomically into its final destination and remove sidecar.
+    if output_path.exists() {
+        fs::remove_file(output_path)?;
+    }
+    fs::rename(&part_path, output_path)?;
+    let _ = fs::remove_file(&sidecar_path);
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_segment(
+    client: Client,
+    url: String,
+    part_path: PathBuf,
+    sidecar_path: PathBuf,
+    shared_state: Arc<Mutex<DownloadState>>,
+    counter: Arc<AtomicU64>,
+    progress: Option<ProgressCallback>,
+    total_size: u64,
+    seg_id: usize,
+    seg_start: u64,
+    seg_end: u64,
+    mut seg_downloaded: u64,
+    max_retries: usize,
+) -> Result<()> {
+    let seg_total = seg_end.saturating_sub(seg_start) + 1;
+    let mut attempt = 0usize;
+
+    loop {
+        if seg_downloaded >= seg_total {
+            return Ok(());
+        }
+
+        let range_start = seg_start + seg_downloaded;
+        let range_header = format!("bytes={range_start}-{seg_end}");
+        debug!(seg_id, %range_header, attempt, "Fetching segment");
+
+        let resp = match client.get(&url).header(RANGE, &range_header).send().await {
+            Ok(r) => r,
+            Err(e) if attempt < max_retries => {
+                attempt += 1;
+                warn!(seg_id, attempt, error = %e, "Segment request failed, retrying");
+                tokio::time::sleep(Duration::from_millis(250 * (1u64 << attempt.min(5)))).await;
+                continue;
+            }
+            Err(e) => return Err(PrismError::Http(e)),
+        };
+
+        if resp.status() != StatusCode::PARTIAL_CONTENT {
+            if attempt < max_retries && resp.status().is_server_error() {
+                attempt += 1;
+                tokio::time::sleep(Duration::from_millis(250 * (1u64 << attempt.min(5)))).await;
+                continue;
+            }
+            return Err(PrismError::UnexpectedStatus {
+                status: resp.status().as_u16(),
+                url,
+            });
+        }
+
+        // Each worker holds its own File handle so positioned writes stay race-free on Windows & Unix.
+        let file = OpenOptions::new().write(true).open(&part_path)?;
+        let mut stream = resp.bytes_stream();
+        let mut write_offset = range_start;
+        let mut since_checkpoint = 0u64;
+
+        let mut failed: Option<PrismError> = None;
+        while let Some(chunk_res) = stream.next().await {
+            let chunk = match chunk_res {
+                Ok(c) => c,
+                Err(e) => {
+                    failed = Some(PrismError::Http(e));
+                    break;
+                }
+            };
+
+            let remaining = (seg_end - write_offset + 1) as usize;
+            let slice = if chunk.len() > remaining {
+                &chunk[..remaining]
+            } else {
+                &chunk[..]
+            };
+
+            write_all_at(&file, slice, write_offset)?;
+            let n = slice.len() as u64;
+            write_offset += n;
+            seg_downloaded += n;
+            since_checkpoint += n;
+
+            let total_done = counter.fetch_add(n, Ordering::Relaxed) + n;
+            if let Some(cb) = &progress {
+                cb(total_done, Some(total_size));
+            }
+
+            if since_checkpoint >= 512 * 1024 {
+                since_checkpoint = 0;
+                let mut guard = shared_state.lock().await;
+                if let Some(s) = guard.segments.get_mut(seg_id) {
+                    s.downloaded = seg_downloaded;
+                }
+                let _ = guard.save_atomic(&sidecar_path);
+            }
+
+            if seg_downloaded >= seg_total {
+                break;
+            }
+        }
+
+        // Persist final segment progress before exiting or retrying.
+        {
+            let mut guard = shared_state.lock().await;
+            if let Some(s) = guard.segments.get_mut(seg_id) {
+                s.downloaded = seg_downloaded;
+            }
+            let _ = guard.save_atomic(&sidecar_path);
+        }
+
+        if let Some(err) = failed {
+            if attempt < max_retries {
+                attempt += 1;
+                warn!(seg_id, attempt, error = %err, "Segment stream interrupted, retrying");
+                tokio::time::sleep(Duration::from_millis(250 * (1u64 << attempt.min(5)))).await;
+                continue;
+            }
+            return Err(err);
+        }
+
+        if seg_downloaded >= seg_total {
+            return Ok(());
+        }
+    }
+}
+
+async fn download_single(
+    client: &Client,
+    opts: &DownloadOptions,
+    output_path: &Path,
+    total_size: Option<u64>,
+) -> Result<u64> {
+    let part_path = DownloadState::part_path(output_path);
+    let resp = client.get(&opts.url).send().await?;
+    if !resp.status().is_success() {
+        return Err(PrismError::UnexpectedStatus {
+            status: resp.status().as_u16(),
+            url: opts.url.clone(),
+        });
+    }
+
+    let mut file = File::create(&part_path)?;
+    let mut stream = resp.bytes_stream();
+    let mut written = 0u64;
+
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = chunk_res?;
+        std::io::Write::write_all(&mut file, &chunk)?;
+        written += chunk.len() as u64;
+        if let Some(cb) = &opts.progress {
+            cb(written, total_size);
+        }
+    }
+
+    if output_path.exists() {
+        fs::remove_file(output_path)?;
+    }
+    fs::rename(&part_path, output_path)?;
+    Ok(written)
+}
+
+#[cfg(windows)]
+fn write_all_at(file: &File, mut buf: &[u8], mut offset: u64) -> io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !buf.is_empty() {
+        let n = file.seek_write(buf, offset)?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "failed to write segment bytes",
+            ));
+        }
+        buf = &buf[n..];
+        offset += n as u64;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn write_all_at(file: &File, mut buf: &[u8], mut offset: u64) -> io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    while !buf.is_empty() {
+        let n = file.write_at(buf, offset)?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "failed to write segment bytes",
+            ));
+        }
+        buf = &buf[n..];
+        offset += n as u64;
+    }
+    Ok(())
+}
+
+pub fn compute_sha256(path: &Path) -> Result<String> {
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 1024 * 1024]; // 1 MiB read buffer
+
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+
+    Ok(hex::encode(hasher.finalize()))
+}

@@ -1,0 +1,22 @@
+{
+  "manifest_version": 3,
+  "name": "Prism Downloader",
+  "version": "0.1.0",
+  "description": "Send browser downloads to Prism Downloader for accelerated multi-connection downloading and parallel ZIP extraction.",
+  "permissions": [
+    "downloads",
+    "contextMenus",
+    "storage",
+    "notifications"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1:41920/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Prism Downloader"
+  }
+}
