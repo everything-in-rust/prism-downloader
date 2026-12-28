@@ -1114,13 +1114,26 @@ fn render_download_row(ui: &mut egui::Ui, manager: &DownloadManager, item: &Down
                     | DownloadStatus::Extracting
                     | DownloadStatus::Converting
             ) {
+                // Detailed Windows-style active download card: description, hero progress bar, ETA, and live chunk map
+                ui.label(
+                    RichText::new(format!("From: {}", truncate_middle(&item.url, 72)))
+                        .size(11.5)
+                        .color(TEXT_MUTED),
+                );
+                ui.label(
+                    RichText::new(format!("Saving to: {}", item.output_path.display()))
+                        .size(11.5)
+                        .color(TEXT_MUTED),
+                );
+                ui.add_space(6.0);
+
                 let pct_text = match item.total_bytes {
                     Some(t) if t > 0 => format!("{}%", (fraction * 100.0).round() as u32),
                     _ => "Working...".to_string(),
                 };
                 let bar = egui::ProgressBar::new(fraction)
-                    .desired_height(14.0)
-                    .text(RichText::new(pct_text).size(11.0).color(ACCENT_INK))
+                    .desired_height(16.0)
+                    .text(RichText::new(pct_text).size(11.5).strong().color(ACCENT_INK))
                     .fill(if matches!(
                         item.status,
                         DownloadStatus::Extracting | DownloadStatus::Converting
@@ -1131,6 +1144,98 @@ fn render_download_row(ui: &mut egui::Ui, manager: &DownloadManager, item: &Down
                     })
                     .animate(true);
                 ui.add(bar);
+
+                // Live per-chunk visualization (every active/completed stream + stolen chunks)
+                if !item.segments.is_empty() {
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "Chunks ({} active/total{})",
+                            item.segments.len(),
+                            if item.stolen_segments > 0 {
+                                format!(", {} dynamically stolen", item.stolen_segments)
+                            } else {
+                                String::new()
+                            }
+                        ))
+                        .size(11.5)
+                        .color(TEXT_SECONDARY),
+                    );
+                    ui.add_space(4.0);
+
+                    // Draw a sleek unified chunk map strip across the full width (like IDM / Windows disk bar)
+                    let map_width = ui.available_width().max(120.0);
+                    let (map_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(map_width, 14.0), egui::Sense::hover());
+                    let painter = ui.painter();
+                    painter.rect_filled(map_rect, Rounding::same(4.0), BG_CONTROL);
+                    let total_file_bytes = item.total_bytes.unwrap_or(1).max(1) as f32;
+                    for seg in &item.segments {
+                        let x0 = map_rect.left() + (seg.start as f32 / total_file_bytes) * map_rect.width();
+                        let x1 = map_rect.left()
+                            + ((seg.start + seg.downloaded) as f32 / total_file_bytes) * map_rect.width();
+                        if x1 > x0 {
+                            let fill_rect = egui::Rect::from_min_max(
+                                Pos2::new(x0, map_rect.top()),
+                                Pos2::new(x1.min(map_rect.right()), map_rect.bottom()),
+                            );
+                            let color = if seg.stolen { STATUS_EXTRACT } else { ACCENT };
+                            painter.rect_filled(fill_rect, Rounding::same(2.0), color);
+                        }
+                        // Hairline divider at chunk boundary
+                        if x0 > map_rect.left() {
+                            painter.line_segment(
+                                [Pos2::new(x0, map_rect.top()), Pos2::new(x0, map_rect.bottom())],
+                                Stroke::new(1.0_f32, BG_APP),
+                            );
+                        }
+                    }
+
+                    // Individual compact chunk bars in a 2-column grid
+                    ui.add_space(6.0);
+                    let col_w = ((ui.available_width() - 12.0) / 2.0).max(120.0);
+                    egui::Grid::new(format!("chunks_grid_{}", item.id))
+                        .num_columns(2)
+                        .spacing(Vec2::new(12.0, 4.0))
+                        .show(ui, |ui| {
+                            for (i, seg) in item.segments.iter().enumerate() {
+                                let seg_frac = if seg.total > 0 {
+                                    (seg.downloaded as f32 / seg.total as f32).clamp(0.0, 1.0)
+                                } else {
+                                    0.0
+                                };
+                                let tag = if seg.stolen {
+                                    format!("#{}*", seg.id + 1)
+                                } else {
+                                    format!("#{}", seg.id + 1)
+                                };
+                                ui.horizontal(|ui| {
+                                    ui.set_min_width(col_w);
+                                    ui.label(
+                                        RichText::new(tag)
+                                            .size(11.0)
+                                            .color(if seg.stolen { STATUS_EXTRACT } else { TEXT_SECONDARY }),
+                                    );
+                                    let seg_bar = egui::ProgressBar::new(seg_frac)
+                                        .desired_width((col_w - 110.0).max(50.0))
+                                        .desired_height(8.0)
+                                        .fill(if seg.stolen { STATUS_EXTRACT } else { ACCENT });
+                                    ui.add(seg_bar);
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{}%",
+                                            (seg_frac * 100.0).round() as u32
+                                        ))
+                                        .size(10.5)
+                                        .color(TEXT_MUTED),
+                                    );
+                                });
+                                if i % 2 == 1 {
+                                    ui.end_row();
+                                }
+                            }
+                        });
+                }
                 ui.add_space(6.0);
             }
 
@@ -1211,6 +1316,17 @@ fn render_download_row(ui: &mut egui::Ui, manager: &DownloadManager, item: &Down
                 ui.label(RichText::new(err).size(12.0).color(STATUS_ERR));
             }
         });
+}
+
+fn truncate_middle(s: &str, max_len: usize) -> String {
+    if s.chars().count() <= max_len {
+        return s.to_string();
+    }
+    let head = max_len / 2 - 2;
+    let tail = max_len - head - 3;
+    let start: String = s.chars().take(head).collect();
+    let end: String = s.chars().rev().take(tail).collect::<Vec<_>>().into_iter().rev().collect();
+    format!("{start}...{end}")
 }
 
 fn format_eta(seconds: u64) -> String {

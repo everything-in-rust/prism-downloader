@@ -306,6 +306,23 @@ button:focus-visible {
   background: var(--extract);
 }
 
+.chunk-bar {
+  position: relative;
+  height: 6px;
+}
+
+.chunk-fill {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  background: var(--accent);
+  border-right: 1px solid var(--bg);
+}
+
+.chunk-fill.stolen {
+  background: var(--extract);
+}
+
 .empty {
   color: var(--secondary);
   font-size: 12px;

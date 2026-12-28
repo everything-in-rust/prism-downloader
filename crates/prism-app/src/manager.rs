@@ -4,7 +4,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use prism_core::{
-    convert_file, download_file, extract_archive, is_supported_archive, DownloadOptions, PrismError,
+    convert_file, download_file, extract_archive, is_supported_archive, DownloadOptions,
+    PrismError, SegmentProgress,
 };
 use serde::Serialize;
 use tokio::runtime::Handle;
@@ -45,6 +46,7 @@ pub struct DownloadEntry {
     pub status: DownloadStatus,
     pub used_segments: usize,
     pub stolen_segments: usize,
+    pub segments: Vec<SegmentProgress>,
     pub note: Option<String>,
     pub error: Option<String>,
 }
@@ -199,6 +201,7 @@ impl DownloadManager {
                 status: DownloadStatus::Queued,
                 used_segments: connections,
                 stolen_segments: 0,
+                segments: Vec::new(),
                 note: None,
                 error: None,
             };
@@ -448,12 +451,23 @@ impl DownloadManager {
                 }
             });
 
+            let inner_seg = inner.clone();
+            let seg_progress = Arc::new(move |segments: Vec<SegmentProgress>| {
+                let mut state = inner_seg.lock().unwrap();
+                if let Some(entry) = state.entries.iter_mut().find(|e| e.id == id) {
+                    entry.used_segments = segments.len();
+                    entry.stolen_segments = segments.iter().filter(|s| s.stolen).count();
+                    entry.segments = segments;
+                }
+            });
+
             let mut opts = DownloadOptions::new(url);
             opts.output_path = Some(output_path.clone());
             opts.referrer = referrer;
             opts.connections = connections;
             opts.allow_helper_install = allow_helper_install;
             opts.progress = Some(progress);
+            opts.segments_progress = Some(seg_progress);
 
             match download_file(opts).await {
                 Ok(res) => {

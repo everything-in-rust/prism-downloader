@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use futures_util::StreamExt;
 use reqwest::header::{
-    ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE, ETAG, RANGE, REFERER,
+    ACCEPT_ENCODING, ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE, ETAG, RANGE,
+    REFERER,
 };
 use reqwest::{Client, StatusCode};
 use sha2::{Digest, Sha256};
@@ -20,8 +21,22 @@ use crate::error::{PrismError, Result};
 use crate::state::{DownloadState, SegmentState};
 use crate::tools;
 
-/// Callback used by CLI or GUI frontends to display progress.
+/// Callback used by CLI or GUI frontends to display overall progress.
 pub type ProgressCallback = Arc<dyn Fn(u64, Option<u64>) + Send + Sync>;
+
+/// Snapshot of a single active/completed download chunk for live UI rendering.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SegmentProgress {
+    pub id: usize,
+    pub start: u64,
+    pub end: u64,
+    pub downloaded: u64,
+    pub total: u64,
+    pub stolen: bool,
+}
+
+/// Callback reporting the live state of every download chunk.
+pub type SegmentsCallback = Arc<dyn Fn(Vec<SegmentProgress>) + Send + Sync>;
 
 #[derive(Clone)]
 pub struct DownloadOptions {
@@ -34,6 +49,7 @@ pub struct DownloadOptions {
     pub referrer: Option<String>,
     pub allow_helper_install: bool,
     pub progress: Option<ProgressCallback>,
+    pub segments_progress: Option<SegmentsCallback>,
 }
 
 impl std::fmt::Debug for DownloadOptions {
@@ -48,6 +64,10 @@ impl std::fmt::Debug for DownloadOptions {
             .field("referrer", &self.referrer)
             .field("allow_helper_install", &self.allow_helper_install)
             .field("progress", &self.progress.as_ref().map(|_| "<callback>"))
+            .field(
+                "segments_progress",
+                &self.segments_progress.as_ref().map(|_| "<callback>"),
+            )
             .finish()
     }
 }
@@ -64,6 +84,7 @@ impl DownloadOptions {
             referrer: None,
             allow_helper_install: true,
             progress: None,
+            segments_progress: None,
         }
     }
 }
@@ -109,18 +130,23 @@ pub async fn download_file(opts: DownloadOptions) -> Result<DownloadResult> {
         return download_with_ytdlp(opts).await;
     }
 
-    let mut client_builder = Client::builder()
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-        .connect_timeout(Duration::from_secs(20));
-
+    let mut default_headers = reqwest::header::HeaderMap::new();
+    // Always request raw bytes (no transparent gzip/br) so byte-range offsets and Content-Length stay exact.
+    default_headers.insert(
+        ACCEPT_ENCODING,
+        reqwest::header::HeaderValue::from_static("identity"),
+    );
     if let Some(ref_url) = opts.referrer.as_deref().filter(|s| !s.is_empty()) {
         if let Ok(val) = reqwest::header::HeaderValue::from_str(ref_url) {
-            let mut headers = reqwest::header::HeaderMap::new();
-            headers.insert(REFERER, val);
-            client_builder = client_builder.default_headers(headers);
+            default_headers.insert(REFERER, val);
         }
     }
-    let client = client_builder.build()?;
+
+    let client = Client::builder()
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+        .default_headers(default_headers)
+        .connect_timeout(Duration::from_secs(20))
+        .build()?;
 
     let meta = probe_remote(&client, trimmed).await?;
     let effective_url = meta.final_url.clone();
@@ -509,31 +535,67 @@ async fn download_with_ytdlp(opts: DownloadOptions) -> Result<DownloadResult> {
 }
 
 async fn probe_remote(client: &Client, url: &str) -> Result<RemoteMeta> {
-    let resp = client.head(url).send().await;
-    let resp = match resp {
-        Ok(r) if r.status().is_success() => r,
-        _ => {
-            // Some servers reject HEAD; fall back to a 1-byte ranged GET probe.
-            let r = client.get(url).header(RANGE, "bytes=0-0").send().await?;
-            if !(r.status().is_success() || r.status() == StatusCode::PARTIAL_CONTENT) {
-                return Err(PrismError::UnexpectedStatus {
-                    status: r.status().as_u16(),
-                    url: url.to_string(),
+    // First try HEAD. Only skip the 1-byte Range GET probe if HEAD explicitly confirms
+    // both exact byte size AND `Accept-Ranges: bytes`.
+    let head_resp = client.head(url).send().await;
+    if let Ok(r) = head_resp {
+        if r.status().is_success() {
+            let headers = r.headers();
+            let accepts_bytes = headers
+                .get(ACCEPT_RANGES)
+                .and_then(|v| v.to_str().ok())
+                .map(|v| v.eq_ignore_ascii_case("bytes"))
+                .unwrap_or(false);
+            let content_len = headers
+                .get(CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok());
+
+            if accepts_bytes && content_len.is_some() {
+                return Ok(RemoteMeta {
+                    final_url: r.url().to_string(),
+                    total_size: content_len,
+                    supports_ranges: true,
+                    etag: headers
+                        .get(ETAG)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string),
+                    suggested_filename: headers
+                        .get(CONTENT_DISPOSITION)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(parse_content_disposition_filename),
+                    content_type: headers
+                        .get(CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string),
                 });
             }
-            r
         }
-    };
+    }
 
-    let final_url = resp.url().to_string();
-    let headers = resp.headers();
+    // Always verify real range support with a 1-byte ranged GET (fixes CDNs that omit Accept-Ranges on HEAD).
+    let r = client
+        .get(url)
+        .header(RANGE, "bytes=0-0")
+        .header(ACCEPT_ENCODING, "identity")
+        .send()
+        .await?;
+    if !(r.status().is_success() || r.status() == StatusCode::PARTIAL_CONTENT) {
+        return Err(PrismError::UnexpectedStatus {
+            status: r.status().as_u16(),
+            url: url.to_string(),
+        });
+    }
+
+    let final_url = r.url().to_string();
+    let headers = r.headers();
     let content_range_total = headers
         .get(reqwest::header::CONTENT_RANGE)
         .and_then(|v| v.to_str().ok())
         .and_then(|cr| cr.split('/').nth(1))
         .and_then(|s| s.parse::<u64>().ok());
 
-    let supports_ranges = resp.status() == StatusCode::PARTIAL_CONTENT
+    let supports_ranges = r.status() == StatusCode::PARTIAL_CONTENT
         || content_range_total.is_some()
         || headers
             .get(ACCEPT_RANGES)
@@ -542,8 +604,7 @@ async fn probe_remote(client: &Client, url: &str) -> Result<RemoteMeta> {
             .unwrap_or(false);
 
     let total_size = content_range_total.or_else(|| {
-        // Only trust Content-Length when we didn't get a 206 Partial Content for a 1-byte probe.
-        if resp.status() == StatusCode::PARTIAL_CONTENT {
+        if r.status() == StatusCode::PARTIAL_CONTENT {
             None
         } else {
             headers
@@ -662,6 +723,28 @@ fn resolve_output_path(url: &str, requested: Option<&Path>, meta: &RemoteMeta) -
     }
 }
 
+fn emit_segments(
+    state: &DownloadState,
+    initial_count: usize,
+    cb: &Option<SegmentsCallback>,
+) {
+    if let Some(callback) = cb {
+        let snapshot = state
+            .segments
+            .iter()
+            .map(|s| SegmentProgress {
+                id: s.id,
+                start: s.start,
+                end: s.end,
+                downloaded: s.downloaded,
+                total: s.total_bytes(),
+                stolen: s.id >= initial_count,
+            })
+            .collect();
+        callback(snapshot);
+    }
+}
+
 async fn download_segmented(
     client: &Client,
     opts: &DownloadOptions,
@@ -718,6 +801,9 @@ async fn download_segmented(
 
     let mut set = JoinSet::new();
     let min_steal_bytes = opts.min_segment_size.max(256 * 1024);
+    let initial_count = state.segments.len();
+
+    emit_segments(&state, initial_count, &opts.segments_progress);
 
     // Spawn one worker per incomplete initial segment; when a worker finishes early,
     // it dynamically steals half of the largest remaining segment from a slower peer.
@@ -736,6 +822,7 @@ async fn download_segmented(
         let counter = downloaded_counter.clone();
         let stolen_cnt = stolen_counter.clone();
         let progress = opts.progress.clone();
+        let seg_progress = opts.segments_progress.clone();
         let max_retries = opts.max_retries;
 
         set.spawn(async move {
@@ -749,6 +836,8 @@ async fn download_segmented(
                     &shared_state,
                     &counter,
                     &progress,
+                    &seg_progress,
+                    initial_count,
                     total_size,
                     current.id,
                     current.start,
@@ -763,6 +852,7 @@ async fn download_segmented(
                     let stolen = guard.try_steal_segment(min_steal_bytes);
                     if stolen.is_some() {
                         let _ = guard.save_atomic(&sidecar_path);
+                        emit_segments(&guard, initial_count, &seg_progress);
                     }
                     stolen
                 };
@@ -821,6 +911,8 @@ async fn download_segment(
     shared_state: &Arc<Mutex<DownloadState>>,
     counter: &Arc<AtomicU64>,
     progress: &Option<ProgressCallback>,
+    seg_progress: &Option<SegmentsCallback>,
+    initial_count: usize,
     total_size: u64,
     seg_id: usize,
     seg_start: u64,
@@ -908,7 +1000,7 @@ async fn download_segment(
             }
 
             // Periodically sync progress AND observe if another worker stole our tail!
-            if since_sync >= 256 * 1024 {
+            if since_sync >= 128 * 1024 {
                 since_sync = 0;
                 let mut guard = shared_state.lock().await;
                 if let Some(s) = guard.segments.get_mut(seg_id) {
@@ -917,6 +1009,7 @@ async fn download_segment(
                     seg_total = s.total_bytes();
                 }
                 let _ = guard.save_atomic(sidecar_path);
+                emit_segments(&guard, initial_count, seg_progress);
             }
 
             if seg_downloaded >= seg_total {
@@ -934,6 +1027,7 @@ async fn download_segment(
                 seg_total = s.total_bytes();
             }
             let _ = guard.save_atomic(sidecar_path);
+            emit_segments(&guard, initial_count, seg_progress);
         }
 
         if let Some(err) = failed {
@@ -977,6 +1071,28 @@ async fn download_single(
         written += chunk.len() as u64;
         if let Some(cb) = &opts.progress {
             cb(written, total_size);
+        }
+        if let Some(seg_cb) = &opts.segments_progress {
+            seg_cb(vec![SegmentProgress {
+                id: 0,
+                start: 0,
+                end: total_size.unwrap_or(written).saturating_sub(1),
+                downloaded: written,
+                total: total_size.unwrap_or(written),
+                stolen: false,
+            }]);
+        }
+    }
+
+    // Never silently accept a truncated download when Content-Length was known!
+    if let Some(expected) = total_size {
+        if written < expected {
+            return Err(PrismError::Io(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!(
+                    "Download ended early: received {written} bytes of {expected} expected bytes"
+                ),
+            )));
         }
     }
 

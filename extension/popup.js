@@ -117,17 +117,30 @@ async function refresh() {
           item.status === "queued" ||
           item.status === "extracting" ||
           item.status === "converting";
+
+        let barHtml = "";
+        if (showBar) {
+          if (Array.isArray(item.segments) && item.segments.length > 1 && item.total_bytes > 0) {
+            const chunks = item.segments
+              .map((seg) => {
+                const left = (seg.start / item.total_bytes) * 100;
+                const width = (seg.downloaded / item.total_bytes) * 100;
+                const cls = seg.stolen ? "chunk-fill stolen" : "chunk-fill";
+                return `<div class="${cls}" style="left:${left.toFixed(2)}%;width:${width.toFixed(2)}%"></div>`;
+              })
+              .join("");
+            barHtml = `<div class="bar chunk-bar">${chunks}</div>`;
+          } else {
+            barHtml = `<div class="bar"><div class="bar-fill ${item.status === "extracting" || item.status === "converting" ? "extracting" : ""}" style="width:${pct}%"></div></div>`;
+          }
+        }
         return `
           <div class="item">
             <div class="item-top">
               <span class="item-name" title="${escapeHtml(item.filename)}">${escapeHtml(item.filename)}</span>
               <span class="item-status ${statusClass}">${label}</span>
             </div>
-            ${
-              showBar
-                ? `<div class="bar"><div class="bar-fill ${item.status === "extracting" || item.status === "converting" ? "extracting" : ""}" style="width:${pct}%"></div></div>`
-                : ""
-            }
+            ${barHtml}
           </div>
         `;
       })
