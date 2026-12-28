@@ -372,25 +372,33 @@ impl PrismApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(BG_APP))
             .show(ctx, |ui| {
-                ui.vertical_centered(|ui| {
-                    let top_pad = ((ui.available_height() - 480.0) * 0.38).max(20.0);
-                    ui.add_space(top_pad);
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.vertical_centered(|ui| {
+                            let top_pad = ((ui.available_height() - 520.0) * 0.35).max(18.0);
+                            ui.add_space(top_pad);
 
-                    egui::Frame::none()
-                        .fill(BG_SURFACE)
-                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                        .rounding(Rounding::same(12.0))
-                        .inner_margin(egui::Margin::same(28.0))
-                        .show(ui, |ui| {
-                            ui.set_max_width(470.0);
-                            ui.set_min_width(420.0);
+                            egui::Frame::none()
+                                .fill(BG_SURFACE)
+                                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                .rounding(Rounding::same(12.0))
+                                .inner_margin(egui::Margin::same(26.0))
+                                .show(ui, |ui| {
+                                    ui.set_max_width(480.0);
+                                    ui.set_min_width(420.0);
 
-                            match self.setup_step {
-                                SetupStep::Preferences => self.render_setup_preferences(ui, online),
-                                SetupStep::Browser => self.render_setup_browser(ui, online),
-                            }
+                                    match self.setup_step {
+                                        SetupStep::Preferences => {
+                                            self.render_setup_preferences(ui, online)
+                                        }
+                                        SetupStep::Browser => self.render_setup_browser(ui, online),
+                                    }
+                                });
+
+                            ui.add_space(20.0);
                         });
-                });
+                    });
             });
     }
 
