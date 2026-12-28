@@ -97,7 +97,7 @@ pub fn resolve_tool(base: &str, version_flag: &str) -> Option<PathBuf> {
 }
 
 /// Ensures `yt-dlp` is available, automatically downloading the official standalone binary on first use.
-pub async fn ensure_ytdlp() -> Result<PathBuf> {
+pub async fn ensure_ytdlp(progress: Option<crate::download::ProgressCallback>) -> Result<PathBuf> {
     if let Some(path) = resolve_tool("yt-dlp", "--version") {
         return Ok(path);
     }
@@ -114,7 +114,7 @@ pub async fn ensure_ytdlp() -> Result<PathBuf> {
     let url = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp";
 
     info!("Auto-fetching yt-dlp helper into {}", target.display());
-    download_to_file(url, &target).await?;
+    download_to_file(url, &target, progress).await?;
     make_executable(&target);
     Ok(target)
 }
@@ -161,7 +161,7 @@ pub async fn ensure_ffmpeg() -> Result<PathBuf> {
     let extract_dir = bin_dir.join("_ffmpeg_extract");
 
     info!("Auto-fetching ffmpeg helper into {}", bin_dir.display());
-    download_to_file(url, &archive_path).await?;
+    download_to_file(url, &archive_path, None).await?;
     let _ = fs::remove_dir_all(&extract_dir);
     extract_archive(&archive_path, &extract_dir)?;
 
@@ -182,7 +182,7 @@ pub async fn ensure_ffmpeg() -> Result<PathBuf> {
 }
 
 /// Ensures `aria2c` is available on Windows automatically (or checks `PATH` / managed `bin/` on all OSes).
-pub async fn ensure_aria2c() -> Result<PathBuf> {
+pub async fn ensure_aria2c(progress: Option<crate::download::ProgressCallback>) -> Result<PathBuf> {
     if let Some(path) = resolve_tool("aria2c", "--version") {
         return Ok(path);
     }
@@ -197,7 +197,7 @@ pub async fn ensure_aria2c() -> Result<PathBuf> {
         let extract_dir = bin_dir.join("_aria2_extract");
 
         info!("Auto-fetching aria2c helper into {}", bin_dir.display());
-        download_to_file(url, &archive_path).await?;
+        download_to_file(url, &archive_path, progress).await?;
         let _ = fs::remove_dir_all(&extract_dir);
         extract_archive(&archive_path, &extract_dir)?;
 
@@ -225,7 +225,11 @@ pub async fn ensure_aria2c() -> Result<PathBuf> {
     }
 }
 
-async fn download_to_file(url: &str, dest: &Path) -> Result<()> {
+async fn download_to_file(
+    url: &str,
+    dest: &Path,
+    progress: Option<crate::download::ProgressCallback>,
+) -> Result<()> {
     let client = Client::builder()
         .user_agent(concat!("PrismDownloader/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(20))
@@ -239,12 +243,18 @@ async fn download_to_file(url: &str, dest: &Path) -> Result<()> {
         });
     }
 
+    let total = resp.content_length();
+    let mut done = 0u64;
     let tmp = dest.with_extension("tmp");
     let mut file = File::create(&tmp)?;
     let mut stream = resp.bytes_stream();
     while let Some(chunk) = stream.next().await {
         let bytes = chunk?;
         file.write_all(&bytes)?;
+        done += bytes.len() as u64;
+        if let Some(cb) = &progress {
+            cb(done, total);
+        }
     }
     file.flush()?;
     drop(file);

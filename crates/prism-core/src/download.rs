@@ -343,7 +343,7 @@ async fn download_with_aria2(opts: DownloadOptions) -> Result<DownloadResult> {
             reason: "Prism needs the lightweight aria2c helper to download torrent and magnet links.".into(),
         });
     }
-    let aria2_bin = tools::ensure_aria2c().await?;
+    let aria2_bin = tools::ensure_aria2c(opts.progress.clone()).await?;
 
     let target_dir = opts
         .output_path
@@ -398,7 +398,7 @@ async fn download_with_ytdlp(opts: DownloadOptions) -> Result<DownloadResult> {
             reason: "Prism needs the open-source yt-dlp helper (~18 MB, one-time download) to grab streaming videos like YouTube.".into(),
         });
     }
-    let ytdlp_bin = tools::ensure_ytdlp().await?;
+    let ytdlp_bin = tools::ensure_ytdlp(opts.progress.clone()).await?;
 
     let output_dir = opts
         .output_path
@@ -413,41 +413,86 @@ async fn download_with_ytdlp(opts: DownloadOptions) -> Result<DownloadResult> {
     let url = opts.url.clone();
     let template_str = template.to_string_lossy().to_string();
     let connections = opts.connections.clamp(1, 16);
+    let progress_cb = opts.progress.clone();
 
-    let output = tokio::task::spawn_blocking(move || {
+    let (status, last_path, stderr_tail) = tokio::task::spawn_blocking(move || {
+        use std::io::{BufRead, BufReader};
+        use std::process::Stdio;
+
         let mut cmd = Command::new(ytdlp_bin);
         cmd.args([
             "-N",
             &connections.to_string(),
             "--merge-output-format",
             "mp4",
+            "--newline",
+            "--progress-template",
+            "PRISM:%(progress.downloaded_bytes)s/%(progress.total_bytes)s/%(progress.total_bytes_estimate)s",
             "-o",
             &template_str,
             "--print",
             "after_move:filepath",
             &url,
-        ]);
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
         tools::hide_console(&mut cmd);
-        cmd.output()
+
+        let mut child = cmd.spawn()?;
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+
+        let err_handle = std::thread::spawn(move || {
+            let mut lines = Vec::new();
+            if let Some(err) = stderr {
+                for line in BufReader::new(err).lines().flatten() {
+                    lines.push(line);
+                    if lines.len() > 8 {
+                        lines.remove(0);
+                    }
+                }
+            }
+            lines.join(" | ")
+        });
+
+        let mut last_path: Option<PathBuf> = None;
+        if let Some(out) = stdout {
+            for line in BufReader::new(out).lines().flatten() {
+                let trimmed = line.trim();
+                if let Some(rest) = trimmed.strip_prefix("PRISM:") {
+                    let mut parts = rest.split('/');
+                    let done = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+                    let total = parts
+                        .next()
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .or_else(|| parts.next().and_then(|s| s.parse::<u64>().ok()));
+                    if let Some(cb) = &progress_cb {
+                        cb(done, total);
+                    }
+                } else if !trimmed.is_empty() {
+                    let p = PathBuf::from(trimmed);
+                    if p.exists() {
+                        last_path = Some(p);
+                    }
+                }
+            }
+        }
+
+        let status = child.wait()?;
+        let stderr_tail = err_handle.join().unwrap_or_default();
+        Ok::<_, io::Error>((status, last_path, stderr_tail))
     })
     .await
     .map_err(|e| io::Error::new(io::ErrorKind::Other, e))??;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    if !status.success() {
         return Err(PrismError::Io(io::Error::new(
             io::ErrorKind::Other,
-            format!("yt-dlp failed: {}", stderr.trim()),
+            format!("yt-dlp failed: {}", stderr_tail.trim()),
         )));
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let final_path = stdout
-        .lines()
-        .last()
-        .map(|s| PathBuf::from(s.trim()))
-        .filter(|p| p.exists())
-        .unwrap_or(output_dir);
+    let final_path = last_path.unwrap_or(output_dir);
     let bytes_written = fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
 
     if let Some(cb) = &opts.progress {

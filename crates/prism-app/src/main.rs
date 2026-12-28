@@ -886,6 +886,11 @@ impl PrismApp {
             if ui.button("Open config folder").clicked() {
                 self.manager.open_folder(&AppConfig::config_path());
             }
+            ui.add_space(8.0);
+            if ui.button("Run setup wizard").clicked() {
+                self.setup_step = SetupStep::Preferences;
+                self.view = ViewMode::Setup;
+            }
         });
     }
 
@@ -1109,8 +1114,13 @@ fn render_download_row(ui: &mut egui::Ui, manager: &DownloadManager, item: &Down
                     | DownloadStatus::Extracting
                     | DownloadStatus::Converting
             ) {
+                let pct_text = match item.total_bytes {
+                    Some(t) if t > 0 => format!("{}%", (fraction * 100.0).round() as u32),
+                    _ => "Working...".to_string(),
+                };
                 let bar = egui::ProgressBar::new(fraction)
-                    .desired_height(6.0)
+                    .desired_height(14.0)
+                    .text(RichText::new(pct_text).size(11.0).color(ACCENT_INK))
                     .fill(if matches!(
                         item.status,
                         DownloadStatus::Extracting | DownloadStatus::Converting
