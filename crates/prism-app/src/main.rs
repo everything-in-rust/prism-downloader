@@ -51,6 +51,12 @@ enum ViewMode {
     Settings,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SetupStep {
+    Preferences,
+    Browser,
+}
+
 struct TrayHandle {
     _tray: TrayIcon,
     open_id: MenuId,
@@ -70,6 +76,7 @@ struct PrismApp {
     url_input: String,
     ext_feedback: Option<String>,
     view: ViewMode,
+    setup_step: SetupStep,
     tab: FilterTab,
     logo_tex: Option<TextureHandle>,
     tray: Option<TrayHandle>,
@@ -126,6 +133,7 @@ impl PrismApp {
             url_input: String::new(),
             ext_feedback: None,
             view: initial_view,
+            setup_step: SetupStep::Preferences,
             tab: FilterTab::All,
             logo_tex,
             tray,
@@ -345,7 +353,7 @@ impl PrismApp {
             .frame(egui::Frame::none().fill(BG_APP))
             .show(ctx, |ui| {
                 ui.vertical_centered(|ui| {
-                    let top_pad = ((ui.available_height() - 420.0) * 0.42).max(28.0);
+                    let top_pad = ((ui.available_height() - 480.0) * 0.38).max(20.0);
                     ui.add_space(top_pad);
 
                     egui::Frame::none()
@@ -354,61 +362,238 @@ impl PrismApp {
                         .rounding(Rounding::same(12.0))
                         .inner_margin(egui::Margin::same(28.0))
                         .show(ui, |ui| {
-                            ui.set_max_width(440.0);
-                            ui.set_min_width(400.0);
+                            ui.set_max_width(470.0);
+                            ui.set_min_width(420.0);
 
-                            ui.horizontal(|ui| {
-                                render_logo(ui, self.logo_tex.as_ref(), 28.0);
-                                ui.add_space(8.0);
-                                ui.label(
-                                    RichText::new("Set up Prism once")
-                                        .size(22.0)
-                                        .strong()
-                                        .color(TEXT_PRIMARY),
-                                );
-                            });
-
-                            ui.add_space(6.0);
-                            ui.label(
-                                RichText::new(
-                                    "Choose your defaults below. After this, Prism catches browser downloads and extracts ZIP files automatically.",
-                                )
-                                .size(13.0)
-                                .color(TEXT_SECONDARY),
-                            );
-
-                            ui.add_space(20.0);
-                            self.render_config_fields(ui);
-                            ui.add_space(16.0);
-
-                            let bridge_note = if online {
-                                "Local browser bridge is active on 127.0.0.1:41920."
-                            } else {
-                                "Port 41920 is busy; close any other Prism instance to link your browser."
-                            };
-                            ui.label(
-                                RichText::new(bridge_note)
-                                    .size(12.0)
-                                    .color(if online { TEXT_MUTED } else { STATUS_ERR }),
-                            );
-
-                            ui.add_space(20.0);
-                            let cta = egui::Button::new(
-                                RichText::new("Turn on Autopilot")
-                                    .size(14.0)
-                                    .strong()
-                                    .color(ACCENT_INK),
-                            )
-                            .fill(ACCENT)
-                            .rounding(Rounding::same(8.0))
-                            .min_size(Vec2::new(ui.available_width(), 38.0));
-
-                            if ui.add(cta).clicked() {
-                                self.complete_setup();
+                            match self.setup_step {
+                                SetupStep::Preferences => self.render_setup_preferences(ui, online),
+                                SetupStep::Browser => self.render_setup_browser(ui, online),
                             }
                         });
                 });
             });
+    }
+
+    fn render_setup_preferences(&mut self, ui: &mut egui::Ui, online: bool) {
+        ui.horizontal(|ui| {
+            render_logo(ui, self.logo_tex.as_ref(), 28.0);
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new("Set up Prism once")
+                    .size(22.0)
+                    .strong()
+                    .color(TEXT_PRIMARY),
+            );
+        });
+
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new(
+                "Choose your defaults below. After this, Prism catches browser downloads and extracts ZIP files automatically.",
+            )
+            .size(13.0)
+            .color(TEXT_SECONDARY),
+        );
+
+        ui.add_space(18.0);
+        self.render_config_fields(ui);
+        ui.add_space(14.0);
+
+        let bridge_note = if online {
+            "Ready to link with your browser."
+        } else {
+            "Port 41920 is busy; close any other Prism instance to link your browser."
+        };
+        ui.label(
+            RichText::new(bridge_note)
+                .size(12.0)
+                .color(if online { TEXT_MUTED } else { STATUS_ERR }),
+        );
+
+        ui.add_space(18.0);
+        let cta = egui::Button::new(
+            RichText::new("Next: Connect browser")
+                .size(14.0)
+                .strong()
+                .color(ACCENT_INK),
+        )
+        .fill(ACCENT)
+        .rounding(Rounding::same(8.0))
+        .min_size(Vec2::new(ui.available_width(), 38.0));
+
+        if ui.add(cta).clicked() {
+            self.config.setup_complete = true;
+            self.config.autopilot_enabled = true;
+            self.persist_config();
+            self.ext_feedback = None;
+            self.setup_step = SetupStep::Browser;
+        }
+    }
+
+    fn render_setup_browser(&mut self, ui: &mut egui::Ui, online: bool) {
+        ui.horizontal(|ui| {
+            render_logo(ui, self.logo_tex.as_ref(), 28.0);
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new("Connect your browser")
+                    .size(22.0)
+                    .strong()
+                    .color(TEXT_PRIMARY),
+            );
+        });
+
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new(
+                "This takes 30 seconds and only needs to be done once. It lets Prism automatically speed up downloads from Chrome, Edge, or Brave.",
+            )
+            .size(13.0)
+            .color(TEXT_SECONDARY),
+        );
+
+        ui.add_space(16.0);
+
+        // Step 1
+        ui.label(
+            RichText::new("1. Open the extension folder")
+                .size(13.5)
+                .strong()
+                .color(TEXT_PRIMARY),
+        );
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new("Click the button below. We'll open the folder and copy its location for you.")
+                .size(12.5)
+                .color(TEXT_SECONDARY),
+        );
+        ui.add_space(6.0);
+        let folder_btn = egui::Button::new(
+            RichText::new("Open extension folder & copy path")
+                .size(13.0)
+                .strong()
+                .color(ACCENT_INK),
+        )
+        .fill(ACCENT)
+        .rounding(Rounding::same(7.0))
+        .min_size(Vec2::new(ui.available_width(), 34.0));
+
+        if ui.add(folder_btn).clicked() {
+            if let Some(ext_dir) = config::find_extension_dir() {
+                ui.ctx().copy_text(ext_dir.to_string_lossy().to_string());
+                self.manager.open_folder(&ext_dir);
+                self.ext_feedback = Some("Folder opened and path copied!".to_string());
+            } else {
+                self.ext_feedback = Some(
+                    "Couldn't find the extension/ folder next to Prism. Make sure you extracted the full zip.".to_string(),
+                );
+            }
+        }
+        if let Some(msg) = &self.ext_feedback {
+            ui.add_space(4.0);
+            ui.label(RichText::new(msg).size(12.0).color(STATUS_OK));
+        }
+
+        ui.add_space(12.0);
+
+        // Step 2
+        ui.label(
+            RichText::new("2. Open your browser's Extensions page")
+                .size(13.5)
+                .strong()
+                .color(TEXT_PRIMARY),
+        );
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new("Copy one of these, paste it into a new browser tab, and press Enter:")
+                .size(12.5)
+                .color(TEXT_SECONDARY),
+        );
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            if ui.button("Copy chrome://extensions").clicked() {
+                ui.ctx().copy_text("chrome://extensions".to_string());
+                self.ext_feedback = Some("Copied chrome://extensions — paste it in Chrome or Brave.".to_string());
+            }
+            if ui.button("Copy edge://extensions").clicked() {
+                ui.ctx().copy_text("edge://extensions".to_string());
+                self.ext_feedback = Some("Copied edge://extensions — paste it in Microsoft Edge.".to_string());
+            }
+        });
+
+        ui.add_space(12.0);
+
+        // Step 3
+        ui.label(
+            RichText::new("3. Turn on \"Developer mode\"")
+                .size(13.5)
+                .strong()
+                .color(TEXT_PRIMARY),
+        );
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new("Look in the top-right corner of the Extensions page and flip the Developer mode switch ON.")
+                .size(12.5)
+                .color(TEXT_SECONDARY),
+        );
+
+        ui.add_space(12.0);
+
+        // Step 4
+        ui.label(
+            RichText::new("4. Click \"Load unpacked\"")
+                .size(13.5)
+                .strong()
+                .color(TEXT_PRIMARY),
+        );
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new("Click the \"Load unpacked\" button (top-left), pick the extension folder we opened in Step 1 (or press Ctrl+V / Cmd+V), and click Select Folder.")
+                .size(12.5)
+                .color(TEXT_SECONDARY),
+        );
+
+        ui.add_space(14.0);
+        ui.label(
+            RichText::new(if online {
+                "Tip: A quick setup tab will open in your browser once loaded. You can close Prism anytime—it stays in the system tray."
+            } else {
+                "Note: Port 41920 is busy right now. Close any other Prism window to connect."
+            })
+            .size(12.0)
+            .color(if online { TEXT_MUTED } else { STATUS_ERR }),
+        );
+
+        ui.add_space(18.0);
+        ui.horizontal(|ui| {
+            if ui
+                .add(
+                    egui::Button::new(RichText::new("Back").size(13.0).color(TEXT_SECONDARY))
+                        .fill(BG_CONTROL)
+                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                        .rounding(Rounding::same(7.0))
+                        .min_size(Vec2::new(84.0, 36.0)),
+                )
+                .clicked()
+            {
+                self.setup_step = SetupStep::Preferences;
+            }
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let done_btn = egui::Button::new(
+                    RichText::new("Finish & open Prism")
+                        .size(13.5)
+                        .strong()
+                        .color(ACCENT_INK),
+                )
+                .fill(ACCENT)
+                .rounding(Rounding::same(7.0))
+                .min_size(Vec2::new(172.0, 36.0));
+
+                if ui.add(done_btn).clicked() {
+                    self.complete_setup();
+                }
+            });
+        });
     }
 
     fn render_config_fields(&mut self, ui: &mut egui::Ui) {
