@@ -37,6 +37,8 @@ pub struct DownloadEntry {
     pub filename: String,
     pub output_path: PathBuf,
     pub referrer: Option<String>,
+    #[serde(skip)]
+    pub cookies: Option<String>,
     pub connections: usize,
     pub auto_extract: bool,
     pub downloaded_bytes: u64,
@@ -68,6 +70,7 @@ pub struct NewDownloadRequest {
     pub url: String,
     pub filename: Option<String>,
     pub referrer: Option<String>,
+    pub cookies: Option<String>,
     pub connections: Option<usize>,
     pub auto_extract: Option<bool>,
 }
@@ -107,6 +110,7 @@ impl DownloadManager {
                     entry.url.clone(),
                     entry.output_path.clone(),
                     entry.referrer.clone(),
+                    entry.cookies.clone(),
                     entry.connections,
                     entry.auto_extract,
                 ))
@@ -115,12 +119,13 @@ impl DownloadManager {
             }
         };
 
-        if let Some((url, output_path, referrer, connections, auto_extract)) = task {
+        if let Some((url, output_path, referrer, cookies, connections, auto_extract)) = task {
             self.spawn_worker(
                 download_id,
                 url,
                 output_path,
                 referrer,
+                cookies,
                 connections,
                 auto_extract,
                 true,
@@ -166,7 +171,7 @@ impl DownloadManager {
     pub fn enqueue(&self, req: NewDownloadRequest) -> DownloadEntry {
         let url = req.url.trim().to_string();
 
-        let (entry, output_path, referrer, connections, auto_extract) = {
+        let (entry, output_path, referrer, cookies, connections, auto_extract) = {
             let mut state = self.inner.lock().unwrap();
             let id = state.next_id;
             state.next_id += 1;
@@ -192,6 +197,7 @@ impl DownloadManager {
                 filename,
                 output_path: output_path.clone(),
                 referrer: req.referrer.clone(),
+                cookies: req.cookies.clone(),
                 connections,
                 auto_extract,
                 downloaded_bytes: 0,
@@ -206,7 +212,14 @@ impl DownloadManager {
                 error: None,
             };
             state.entries.push(entry.clone());
-            (entry, output_path, req.referrer, connections, auto_extract)
+            (
+                entry,
+                output_path,
+                req.referrer,
+                req.cookies,
+                connections,
+                auto_extract,
+            )
         };
 
         self.spawn_worker(
@@ -214,6 +227,7 @@ impl DownloadManager {
             url,
             output_path,
             referrer,
+            cookies,
             connections,
             auto_extract,
             false,
@@ -234,6 +248,7 @@ impl DownloadManager {
                     entry.url.clone(),
                     entry.output_path.clone(),
                     entry.referrer.clone(),
+                    entry.cookies.clone(),
                     entry.connections,
                     entry.auto_extract,
                 ))
@@ -242,8 +257,17 @@ impl DownloadManager {
             }
         };
 
-        if let Some((url, output_path, referrer, connections, auto_extract)) = task {
-            self.spawn_worker(id, url, output_path, referrer, connections, auto_extract, false);
+        if let Some((url, output_path, referrer, cookies, connections, auto_extract)) = task {
+            self.spawn_worker(
+                id,
+                url,
+                output_path,
+                referrer,
+                cookies,
+                connections,
+                auto_extract,
+                false,
+            );
         }
     }
 
@@ -402,6 +426,7 @@ impl DownloadManager {
         url: String,
         output_path: PathBuf,
         referrer: Option<String>,
+        cookies: Option<String>,
         connections: usize,
         auto_extract: bool,
         allow_helper_install: bool,
@@ -464,6 +489,7 @@ impl DownloadManager {
             let mut opts = DownloadOptions::new(url);
             opts.output_path = Some(output_path.clone());
             opts.referrer = referrer;
+            opts.cookies = cookies;
             opts.connections = connections;
             opts.allow_helper_install = allow_helper_install;
             opts.progress = Some(progress);

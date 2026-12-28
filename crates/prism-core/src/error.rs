@@ -18,6 +18,9 @@ pub enum PrismError {
     #[error("Server returned unexpected status {status} for {url}")]
     UnexpectedStatus { status: u16, url: String },
 
+    #[error("{0}")]
+    Blocked(String),
+
     #[error("SHA-256 mismatch for {path}: expected {expected}, got {actual}")]
     ChecksumMismatch {
         path: PathBuf,

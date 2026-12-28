@@ -250,6 +250,7 @@ impl PrismApp {
             url,
             filename: None,
             referrer: None,
+            cookies: None,
             connections: Some(self.config.connections),
             auto_extract: Some(self.config.auto_extract_zip),
         });

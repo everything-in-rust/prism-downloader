@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use futures_util::StreamExt;
 use reqwest::header::{
-    ACCEPT_ENCODING, ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE, ETAG, RANGE,
-    REFERER,
+    ACCEPT_ENCODING, ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, ETAG,
+    RANGE, REFERER,
 };
 use reqwest::{Client, StatusCode};
 use sha2::{Digest, Sha256};
@@ -47,6 +47,8 @@ pub struct DownloadOptions {
     pub max_retries: usize,
     pub expected_sha256: Option<String>,
     pub referrer: Option<String>,
+    /// Cookie header forwarded by the browser extension for session-protected downloads.
+    pub cookies: Option<String>,
     pub allow_helper_install: bool,
     pub progress: Option<ProgressCallback>,
     pub segments_progress: Option<SegmentsCallback>,
@@ -62,6 +64,7 @@ impl std::fmt::Debug for DownloadOptions {
             .field("max_retries", &self.max_retries)
             .field("expected_sha256", &self.expected_sha256)
             .field("referrer", &self.referrer)
+            .field("cookies", &self.cookies.as_ref().map(|_| "<redacted>"))
             .field("allow_helper_install", &self.allow_helper_install)
             .field("progress", &self.progress.as_ref().map(|_| "<callback>"))
             .field(
@@ -82,6 +85,7 @@ impl DownloadOptions {
             max_retries: 4,
             expected_sha256: None,
             referrer: None,
+            cookies: None,
             allow_helper_install: true,
             progress: None,
             segments_progress: None,
@@ -106,6 +110,48 @@ struct RemoteMeta {
     etag: Option<String>,
     suggested_filename: Option<String>,
     content_type: Option<String>,
+    is_html: bool,
+    html_error_reason: Option<String>,
+}
+
+/// Result of inspecting a URL before handing it to the download engine.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ProbeInfo {
+    pub downloadable: bool,
+    pub reason: Option<String>,
+    pub final_url: String,
+    pub suggested_filename: Option<String>,
+    pub content_type: Option<String>,
+    pub total_size: Option<u64>,
+    pub supports_ranges: bool,
+    pub is_html: bool,
+}
+
+const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+fn build_client(opts: &DownloadOptions) -> Result<Client> {
+    let mut default_headers = reqwest::header::HeaderMap::new();
+    // Always request raw bytes (no transparent gzip/br) so byte-range offsets and Content-Length stay exact.
+    default_headers.insert(
+        ACCEPT_ENCODING,
+        reqwest::header::HeaderValue::from_static("identity"),
+    );
+    if let Some(ref_url) = opts.referrer.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(val) = reqwest::header::HeaderValue::from_str(ref_url) {
+            default_headers.insert(REFERER, val);
+        }
+    }
+    if let Some(cookie) = opts.cookies.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(val) = reqwest::header::HeaderValue::from_str(cookie) {
+            default_headers.insert(COOKIE, val);
+        }
+    }
+
+    Ok(Client::builder()
+        .user_agent(BROWSER_USER_AGENT)
+        .default_headers(default_headers)
+        .connect_timeout(Duration::from_secs(20))
+        .build()?)
 }
 
 /// Smart entrypoint that handles **any** URL or format:
@@ -130,37 +176,15 @@ pub async fn download_file(opts: DownloadOptions) -> Result<DownloadResult> {
         return download_with_ytdlp(opts).await;
     }
 
-    let mut default_headers = reqwest::header::HeaderMap::new();
-    // Always request raw bytes (no transparent gzip/br) so byte-range offsets and Content-Length stay exact.
-    default_headers.insert(
-        ACCEPT_ENCODING,
-        reqwest::header::HeaderValue::from_static("identity"),
-    );
-    if let Some(ref_url) = opts.referrer.as_deref().filter(|s| !s.is_empty()) {
-        if let Ok(val) = reqwest::header::HeaderValue::from_str(ref_url) {
-            default_headers.insert(REFERER, val);
-        }
-    }
-
-    let client = Client::builder()
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-        .default_headers(default_headers)
-        .connect_timeout(Duration::from_secs(20))
-        .build()?;
+    let client = build_client(&opts)?;
 
     let meta = probe_remote(&client, trimmed).await?;
     let effective_url = meta.final_url.clone();
     let output_path = resolve_output_path(&effective_url, opts.output_path.as_deref(), &meta);
 
-    // Guard against servers returning tiny HTML error / anti-bot pages instead of the actual binary file.
-    if looks_like_binary_target(&output_path) && is_html_content_type(meta.content_type.as_deref()) {
-        return Err(PrismError::UnexpectedStatus {
-            status: 403,
-            url: format!(
-                "{} (server returned an HTML page instead of the file — it may require browser cookies/login or bot verification)",
-                effective_url
-            ),
-        });
+    // Guard against servers returning HTML error / anti-bot / login pages instead of the actual file.
+    if let Some(reason) = html_block_reason(&meta, &output_path) {
+        return Err(PrismError::Blocked(reason));
     }
 
     if let Some(parent) = output_path.parent() {
@@ -232,6 +256,103 @@ pub async fn download_file(opts: DownloadOptions) -> Result<DownloadResult> {
         used_segments,
         stolen_segments,
         sha256,
+    })
+}
+
+/// Lightweight pre-flight check used by the browser bridge before Prism takes over a
+/// download from Chrome. It rejects URLs that only resolve to an HTML challenge/login
+/// page (for example links that Chrome reached via a POST form or browser session),
+/// so the extension can leave those downloads to Chrome instead of saving a tiny HTML file.
+pub async fn inspect_download(
+    url: &str,
+    referrer: Option<&str>,
+    cookies: Option<&str>,
+    filename_hint: Option<&str>,
+    strict: bool,
+) -> Result<ProbeInfo> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err(PrismError::InvalidConfig("URL is empty".into()));
+    }
+
+    if is_torrent_source(trimmed) || is_hls_manifest(trimmed) || is_streaming_source(trimmed) {
+        return Ok(ProbeInfo {
+            downloadable: true,
+            reason: None,
+            final_url: trimmed.to_string(),
+            suggested_filename: None,
+            content_type: None,
+            total_size: None,
+            supports_ranges: false,
+            is_html: false,
+        });
+    }
+
+    let mut opts = DownloadOptions::new(trimmed);
+    opts.referrer = referrer.map(str::to_string);
+    opts.cookies = cookies.map(str::to_string);
+    let client = build_client(&opts)?;
+    let meta = probe_remote(&client, trimmed).await?;
+
+    let raw_name = meta
+        .suggested_filename
+        .clone()
+        .or_else(|| filename_from_url(&meta.final_url));
+    let suggested_filename = raw_name
+        .clone()
+        .map(|name| ensure_content_type_extension(name, meta.content_type.as_deref()));
+    let requested_name = filename_hint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            Path::new(s)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| s.to_string())
+        });
+    let hint_name = requested_name
+        .clone()
+        .or_else(|| suggested_filename.clone());
+    let hint_path = hint_name
+        .as_deref()
+        .map(Path::new)
+        .unwrap_or_else(|| Path::new("download"));
+    // Only trust an explicit `.html` name from the browser, Content-Disposition, or the URL —
+    // not one synthesized from an HTML Content-Type (that would defeat the challenge-page guard).
+    let explicit_html = requested_name
+        .as_deref()
+        .or(raw_name.as_deref())
+        .map(|name| is_html_extension(Path::new(name)))
+        .unwrap_or(false);
+
+    let mut downloadable = true;
+    let mut reason = None;
+    if meta.is_html {
+        if strict && !explicit_html {
+            downloadable = false;
+            reason = Some(html_block_reason(&meta, hint_path).unwrap_or_else(|| {
+                "The server returned an HTML web page instead of the file (the site probably needs your browser's login, a form submission, or verification). Chrome will finish this download instead."
+                    .to_string()
+            }));
+        } else if (meta.html_error_reason.is_some() || looks_like_binary_target(hint_path))
+            && !explicit_html
+        {
+            if let Some(block) = html_block_reason(&meta, hint_path) {
+                downloadable = false;
+                reason = Some(block);
+            }
+        }
+    }
+
+    Ok(ProbeInfo {
+        downloadable,
+        reason,
+        final_url: meta.final_url,
+        suggested_filename,
+        content_type: meta.content_type,
+        total_size: meta.total_size,
+        supports_ranges: meta.supports_ranges,
+        is_html: meta.is_html,
     })
 }
 
@@ -536,9 +657,8 @@ async fn download_with_ytdlp(opts: DownloadOptions) -> Result<DownloadResult> {
 
 async fn probe_remote(client: &Client, url: &str) -> Result<RemoteMeta> {
     // First try HEAD. Only skip the 1-byte Range GET probe if HEAD explicitly confirms
-    // both exact byte size AND `Accept-Ranges: bytes`.
-    let head_resp = client.head(url).send().await;
-    if let Ok(r) = head_resp {
+    // both exact byte size AND `Accept-Ranges: bytes` AND it is not an HTML page.
+    if let Ok(r) = client.head(url).send().await {
         if r.status().is_success() {
             let headers = r.headers();
             let accepts_bytes = headers
@@ -550,8 +670,13 @@ async fn probe_remote(client: &Client, url: &str) -> Result<RemoteMeta> {
                 .get(CONTENT_LENGTH)
                 .and_then(|v| v.to_str().ok())
                 .and_then(|s| s.parse::<u64>().ok());
+            let content_type = headers
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            let is_html = is_html_content_type(content_type.as_deref());
 
-            if accepts_bytes && content_len.is_some() {
+            if accepts_bytes && content_len.is_some() && content_type.is_some() && !is_html {
                 return Ok(RemoteMeta {
                     final_url: r.url().to_string(),
                     total_size: content_len,
@@ -564,17 +689,16 @@ async fn probe_remote(client: &Client, url: &str) -> Result<RemoteMeta> {
                         .get(CONTENT_DISPOSITION)
                         .and_then(|v| v.to_str().ok())
                         .and_then(parse_content_disposition_filename),
-                    content_type: headers
-                        .get(CONTENT_TYPE)
-                        .and_then(|v| v.to_str().ok())
-                        .map(str::to_string),
+                    content_type,
+                    is_html: false,
+                    html_error_reason: None,
                 });
             }
         }
     }
 
     // Always verify real range support with a 1-byte ranged GET (fixes CDNs that omit Accept-Ranges on HEAD).
-    let r = client
+    let mut r = client
         .get(url)
         .header(RANGE, "bytes=0-0")
         .header(ACCEPT_ENCODING, "identity")
@@ -587,15 +711,19 @@ async fn probe_remote(client: &Client, url: &str) -> Result<RemoteMeta> {
         });
     }
 
+    let status = r.status();
     let final_url = r.url().to_string();
-    let headers = r.headers();
-    let content_range_total = headers
-        .get(reqwest::header::CONTENT_RANGE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|cr| cr.split('/').nth(1))
-        .and_then(|s| s.parse::<u64>().ok());
+    let headers = r.headers().clone();
+    let header_str = |name: reqwest::header::HeaderName| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+    };
+    let content_range_total = header_str(reqwest::header::CONTENT_RANGE)
+        .and_then(|cr| cr.split('/').nth(1).and_then(|s| s.parse::<u64>().ok()));
 
-    let supports_ranges = r.status() == StatusCode::PARTIAL_CONTENT
+    let supports_ranges = status == StatusCode::PARTIAL_CONTENT
         || content_range_total.is_some()
         || headers
             .get(ACCEPT_RANGES)
@@ -604,30 +732,46 @@ async fn probe_remote(client: &Client, url: &str) -> Result<RemoteMeta> {
             .unwrap_or(false);
 
     let total_size = content_range_total.or_else(|| {
-        if r.status() == StatusCode::PARTIAL_CONTENT {
+        if status == StatusCode::PARTIAL_CONTENT {
             None
         } else {
-            headers
-                .get(CONTENT_LENGTH)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.parse::<u64>().ok())
+            header_str(CONTENT_LENGTH).and_then(|s| s.parse::<u64>().ok())
         }
     });
 
-    let etag = headers
-        .get(ETAG)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
+    let etag = header_str(ETAG);
+    let suggested_filename =
+        header_str(CONTENT_DISPOSITION).and_then(|v| parse_content_disposition_filename(&v));
+    let content_type = header_str(CONTENT_TYPE);
 
-    let suggested_filename = headers
-        .get(CONTENT_DISPOSITION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(parse_content_disposition_filename);
+    let mut is_html = is_html_content_type(content_type.as_deref());
+    let mut html_error_reason = None;
 
-    let content_type = headers
-        .get(CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
+    // Peek at the start of the body for HTML/challenge pages. The 1-byte Range probe normally
+    // returns a single byte, but servers that ignore Range (e.g. POST-only download endpoints)
+    // send their full HTML landing/challenge page — inspect it before deciding to download.
+    let should_sniff = is_html
+        || content_type.is_none()
+        || (status == StatusCode::OK
+            && total_size.map(|n| n <= 2 * 1024 * 1024).unwrap_or(true));
+    if should_sniff {
+        if let Ok(Some(snippet)) =
+            tokio::time::timeout(Duration::from_secs(5), read_response_snippet(&mut r, 16 * 1024))
+                .await
+        {
+            let lower = snippet.to_ascii_lowercase();
+            let trimmed = lower.trim_start_matches('\u{feff}').trim_start();
+            if trimmed.starts_with("<!doctype html")
+                || trimmed.starts_with("<html")
+                || trimmed.starts_with("<head")
+            {
+                is_html = true;
+            }
+            if is_html {
+                html_error_reason = detect_html_interstitial(trimmed);
+            }
+        }
+    }
 
     Ok(RemoteMeta {
         final_url,
@@ -636,7 +780,115 @@ async fn probe_remote(client: &Client, url: &str) -> Result<RemoteMeta> {
         etag,
         suggested_filename,
         content_type,
+        is_html,
+        html_error_reason,
     })
+}
+
+async fn read_response_snippet(resp: &mut reqwest::Response, max_bytes: usize) -> Option<String> {
+    let mut buf = Vec::new();
+    while buf.len() < max_bytes {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                let take = (max_bytes - buf.len()).min(chunk.len());
+                buf.extend_from_slice(&chunk[..take]);
+                if take < chunk.len() {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn detect_html_interstitial(lower_html: &str) -> Option<String> {
+    const MARKERS: &[(&str, &str)] = &[
+        ("cf-turnstile", "a Cloudflare Turnstile verification page"),
+        ("challenges.cloudflare.com", "a Cloudflare verification page"),
+        ("turnstile-required", "a bot-verification page"),
+        ("cf-challenge", "a Cloudflare challenge page"),
+        ("cf_chl_", "a Cloudflare challenge page"),
+        ("just a moment...", "a Cloudflare challenge page"),
+        ("checking your browser", "a browser verification page"),
+        ("attention required! | cloudflare", "a Cloudflare block page"),
+        ("verify you are human", "a bot-verification page"),
+        ("are you a robot", "a bot-verification page"),
+        ("hcaptcha", "a CAPTCHA verification page"),
+        ("recaptcha", "a CAPTCHA verification page"),
+        ("enable javascript and cookies", "a browser verification page"),
+        ("request blocked", "a blocked-request page"),
+        ("access denied", "an access-denied page"),
+    ];
+    MARKERS
+        .iter()
+        .find(|(needle, _)| lower_html.contains(needle))
+        .map(|(_, label)| (*label).to_string())
+}
+
+fn is_html_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|s| s.to_str())
+        .map(|ext| matches!(ext.to_ascii_lowercase().as_str(), "html" | "htm" | "xhtml"))
+        .unwrap_or(false)
+}
+
+fn html_block_reason(meta: &RemoteMeta, output_path: &Path) -> Option<String> {
+    if !meta.is_html || is_html_extension(output_path) {
+        return None;
+    }
+    let kind = meta
+        .html_error_reason
+        .clone()
+        .unwrap_or_else(|| "an HTML web page".to_string());
+    Some(format!(
+        "The server returned {kind} instead of the file (it probably needs your browser's login, a form submission, or verification). Finish this download in your browser or use a direct file link."
+    ))
+}
+
+fn filename_from_url(url: &str) -> Option<String> {
+    let without_query = url.split('?').next().unwrap_or(url);
+    let candidate = without_query.rsplit('/').next().unwrap_or("");
+    if candidate.is_empty() {
+        None
+    } else {
+        Some(candidate.to_string())
+    }
+}
+
+fn content_type_extension(ct: Option<&str>) -> Option<&'static str> {
+    let ct = ct.unwrap_or("").to_ascii_lowercase();
+    if ct.contains("text/html") || ct.contains("application/xhtml+xml") {
+        Some("html")
+    } else if ct.contains("application/json") {
+        Some("json")
+    } else if ct.contains("application/pdf") {
+        Some("pdf")
+    } else if ct.contains("video/mp4") {
+        Some("mp4")
+    } else if ct.contains("audio/mpeg") {
+        Some("mp3")
+    } else if ct.contains("application/zip") {
+        Some("zip")
+    } else if ct.contains("image/png") {
+        Some("png")
+    } else if ct.contains("image/jpeg") {
+        Some("jpg")
+    } else if ct.contains("image/webp") {
+        Some("webp")
+    } else {
+        None
+    }
+}
+
+fn ensure_content_type_extension(name: String, ct: Option<&str>) -> String {
+    if Path::new(&name).extension().is_some() {
+        return name;
+    }
+    match content_type_extension(ct) {
+        Some(ext) => format!("{name}.{ext}"),
+        None => name,
+    }
 }
 
 fn looks_like_binary_target(path: &Path) -> bool {
@@ -1061,12 +1313,62 @@ async fn download_single(
         });
     }
 
-    let mut file = File::create(&part_path)?;
+    let resp_content_type = resp
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
     let mut stream = resp.bytes_stream();
+    let mut file = File::create(&part_path)?;
     let mut written = 0u64;
 
-    while let Some(chunk_res) = stream.next().await {
-        let chunk = chunk_res?;
+    // Buffer the first few KiB before writing so a last-second HTML challenge page can be rejected
+    // instead of being saved as the "downloaded" file.
+    let mut initial_chunks: Vec<Vec<u8>> = Vec::new();
+    let mut initial_len = 0usize;
+    let mut stream_done = false;
+    if !is_html_extension(output_path) {
+        while initial_len < 8 * 1024 {
+            match stream.next().await {
+                Some(Ok(chunk)) => {
+                    initial_len += chunk.len();
+                    initial_chunks.push(chunk.to_vec());
+                }
+                Some(Err(e)) => return Err(PrismError::Http(e)),
+                None => {
+                    stream_done = true;
+                    break;
+                }
+            }
+        }
+        let mut prefix_bytes = Vec::with_capacity(initial_len.min(16 * 1024));
+        for chunk in &initial_chunks {
+            let take = (16 * 1024 - prefix_bytes.len()).min(chunk.len());
+            prefix_bytes.extend_from_slice(&chunk[..take]);
+            if prefix_bytes.len() >= 16 * 1024 {
+                break;
+            }
+        }
+        let lower = String::from_utf8_lossy(&prefix_bytes).to_ascii_lowercase();
+        let trimmed = lower.trim_start_matches('\u{feff}').trim_start().to_string();
+        let markup = trimmed.starts_with("<!doctype html")
+            || trimmed.starts_with("<html")
+            || trimmed.starts_with("<head");
+        let ct_html = is_html_content_type(resp_content_type.as_deref());
+        if let Some(kind) = detect_html_interstitial(&trimmed) {
+            return Err(PrismError::Blocked(format!(
+                "The server returned {kind} instead of the file (it probably needs your browser's login, a form submission, or verification). Finish this download in your browser or use a direct file link."
+            )));
+        }
+        if !is_html_extension(output_path) && (markup || ct_html) {
+            return Err(PrismError::Blocked(
+                "The server returned an HTML web page instead of the file (it probably needs your browser's login, a form submission, or verification). Finish this download in your browser or use a direct file link."
+                    .to_string(),
+            ));
+        }
+    }
+
+    for chunk in initial_chunks {
         std::io::Write::write_all(&mut file, &chunk)?;
         written += chunk.len() as u64;
         if let Some(cb) = &opts.progress {
@@ -1081,6 +1383,27 @@ async fn download_single(
                 total: total_size.unwrap_or(written),
                 stolen: false,
             }]);
+        }
+    }
+
+    if !stream_done {
+        while let Some(chunk_res) = stream.next().await {
+            let chunk = chunk_res?;
+            std::io::Write::write_all(&mut file, &chunk)?;
+            written += chunk.len() as u64;
+            if let Some(cb) = &opts.progress {
+                cb(written, total_size);
+            }
+            if let Some(seg_cb) = &opts.segments_progress {
+                seg_cb(vec![SegmentProgress {
+                    id: 0,
+                    start: 0,
+                    end: total_size.unwrap_or(written).saturating_sub(1),
+                    downloaded: written,
+                    total: total_size.unwrap_or(written),
+                    stolen: false,
+                }]);
+            }
         }
     }
 

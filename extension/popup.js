@@ -53,7 +53,9 @@ addForm.addEventListener("submit", (e) => {
         feedback.textContent = "Queued on autopilot.";
         refresh();
       } else {
-        feedback.textContent = "Prism desktop is offline. Open the app first.";
+        feedback.textContent = res?.error
+          ? res.error
+          : "Prism desktop is offline. Open the app first.";
       }
     }
   );

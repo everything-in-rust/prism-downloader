@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::Arc;
 
@@ -15,6 +16,8 @@ struct ApiAddRequest {
     url: String,
     filename: Option<String>,
     referrer: Option<String>,
+    cookies: Option<String>,
+    strict: Option<bool>,
     connections: Option<usize>,
     auto_extract: Option<bool>,
 }
@@ -185,11 +188,56 @@ async fn handle_connection(
                     || req.url.starts_with("https://")
                     || req.url.to_ascii_lowercase().starts_with("magnet:?") =>
             {
+                // Probe before taking over the browser download. If the link only resolves to an
+                // HTML challenge/login page (or needs a POST form/session), decline it so the
+                // extension resumes Chrome instead of Prism saving a tiny HTML file.
+                let probe = tokio::time::timeout(
+                    std::time::Duration::from_secs(12),
+                    prism_core::inspect_download(
+                        &req.url,
+                        req.referrer.as_deref(),
+                        req.cookies.as_deref(),
+                        req.filename.as_deref(),
+                        req.strict.unwrap_or(false),
+                    ),
+                )
+                .await;
+
+                let info = match probe {
+                    Ok(Ok(info)) => info,
+                    Ok(Err(err)) => {
+                        let msg = serde_json::json!({ "error": err.to_string() }).to_string();
+                        send_json(&mut stream, 422, "Unprocessable Entity", &msg).await?;
+                        return Ok(());
+                    }
+                    Err(_) => {
+                        let msg = serde_json::json!({
+                            "error": "Timed out checking this link — continuing in the browser."
+                        })
+                        .to_string();
+                        send_json(&mut stream, 504, "Gateway Timeout", &msg).await?;
+                        return Ok(());
+                    }
+                };
+
+                if !info.downloadable {
+                    let msg = serde_json::json!({
+                        "error": info.reason.unwrap_or_else(|| {
+                            "This link cannot be downloaded directly by Prism — continuing in the browser.".to_string()
+                        })
+                    })
+                    .to_string();
+                    send_json(&mut stream, 422, "Unprocessable Entity", &msg).await?;
+                    return Ok(());
+                }
+
+                let filename = choose_filename(req.filename, info.suggested_filename);
                 extension_seen.store(true, Ordering::Relaxed);
                 let entry = manager.enqueue(NewDownloadRequest {
                     url: req.url,
-                    filename: req.filename,
+                    filename,
                     referrer: req.referrer,
+                    cookies: req.cookies,
                     connections: req.connections,
                     auto_extract: req.auto_extract,
                 });
@@ -217,6 +265,22 @@ async fn handle_connection(
     Ok(())
 }
 
+fn choose_filename(requested: Option<String>, suggested: Option<String>) -> Option<String> {
+    let requested = requested
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    match (requested, suggested) {
+        (Some(req), Some(sug))
+            if Path::new(&req).extension().is_none()
+                && Path::new(&sug).extension().is_some() =>
+        {
+            Some(sug)
+        }
+        (Some(req), _) => Some(req),
+        (None, sug) => sug,
+    }
+}
+
 fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
 }
@@ -238,4 +302,27 @@ async fn send_json(
     stream.write_all(header.as_bytes()).await?;
     stream.write_all(body.as_bytes()).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::choose_filename;
+
+    #[test]
+    fn prefers_probe_filename_when_browser_name_has_no_extension() {
+        assert_eq!(
+            choose_filename(Some("file".into()), Some("report.pdf".into())),
+            Some("report.pdf".into())
+        );
+        assert_eq!(
+            choose_filename(Some("report.zip".into()), Some("other.pdf".into())),
+            Some("report.zip".into())
+        );
+        assert_eq!(
+            choose_filename(None, Some("page.html".into())),
+            Some("page.html".into())
+        );
+        assert_eq!(choose_filename(Some("file".into()), None), Some("file".into()));
+        assert_eq!(choose_filename(Some("  ".into()), None), None);
+    }
 }

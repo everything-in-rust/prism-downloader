@@ -14,10 +14,12 @@
     "contextMenus",
     "storage",
     "notifications",
-    "alarms"
+    "alarms",
+    "cookies"
   ],
   "host_permissions": [
-    "http://127.0.0.1:41920/*"
+    "http://127.0.0.1:41920/*",
+    "<all_urls>"
   ],
   "background": {
     "service_worker": "background.js"

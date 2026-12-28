@@ -66,7 +66,18 @@ async function fetchPrismHealth() {
   }
 }
 
-async function sendToPrism({ url, filename, referrer, connections, autoExtract }) {
+async function getCookieHeader(url) {
+  if (!chrome.cookies || typeof chrome.cookies.getAll !== "function") return null;
+  try {
+    const cookies = await chrome.cookies.getAll({ url });
+    if (!cookies || cookies.length === 0) return null;
+    return cookies.map((c) => `${c.name}=${c.value}`).join("; ");
+  } catch {
+    return null;
+  }
+}
+
+async function sendToPrism({ url, filename, referrer, connections, autoExtract, cookies, strict }) {
   const res = await fetch(`${PRISM_BASE}/api/downloads?ext=1`, {
     method: "POST",
     headers: {
@@ -77,12 +88,21 @@ async function sendToPrism({ url, filename, referrer, connections, autoExtract }
       url,
       filename: filename || null,
       referrer: referrer || null,
+      cookies: cookies || null,
+      strict: strict === true,
       connections: connections || null,
       auto_extract: typeof autoExtract === "boolean" ? autoExtract : null,
     }),
   });
   if (!res.ok) {
-    throw new Error(`Prism bridge returned HTTP ${res.status}`);
+    let message = `Prism bridge returned HTTP ${res.status}`;
+    try {
+      const data = await res.json();
+      if (data && data.error) message = data.error;
+    } catch {
+      // Keep the HTTP status message.
+    }
+    throw new Error(message);
   }
   return res.json();
 }
@@ -122,9 +142,12 @@ chrome.contextMenus.onClicked.addListener(async (info) => {
   if (!targetUrl) return;
   const settings = await getSettings();
   try {
+    const cookies = await getCookieHeader(targetUrl);
     await sendToPrism({
       url: targetUrl,
       referrer: info.pageUrl,
+      cookies,
+      strict: false,
       connections: settings.connections,
       autoExtract: settings.autoExtract,
     });
@@ -174,10 +197,14 @@ chrome.downloads.onCreated.addListener(async (item) => {
       // Some downloads cannot be paused before metadata finishes; cancel handles them below.
     }
 
+    const cookies = await getCookieHeader(rawUrl);
     await sendToPrism({
       url: rawUrl,
       filename: item.filename ? item.filename.split(/[\\/]/).pop() : null,
       referrer: item.referrer || null,
+      cookies,
+      // Browser handoffs expect a real file: reject HTML/login/challenge pages so Chrome finishes them.
+      strict: true,
       connections: settings.connections,
       autoExtract: settings.autoExtract,
     });
@@ -187,7 +214,7 @@ chrome.downloads.onCreated.addListener(async (item) => {
     await chrome.downloads.erase({ id: item.id });
     paused = false;
   } catch (err) {
-    console.warn("Failed to hand off download to Prism, resuming browser download:", err);
+    console.warn("Prism declined this download, resuming browser download:", err?.message || err);
     if (paused) {
       try {
         await chrome.downloads.resume(item.id);
@@ -202,14 +229,20 @@ chrome.downloads.onCreated.addListener(async (item) => {
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg?.type === "SEND_URL") {
-    getSettings().then((settings) => {
-      sendToPrism({
-        ...msg.payload,
-        connections: settings.connections,
-        autoExtract: settings.autoExtract,
-      })
-        .then((data) => sendResponse({ ok: true, data }))
-        .catch((err) => sendResponse({ ok: false, error: err.message }));
+    getSettings().then(async (settings) => {
+      try {
+        const cookies = await getCookieHeader(msg.payload.url);
+        const data = await sendToPrism({
+          ...msg.payload,
+          cookies,
+          strict: false,
+          connections: settings.connections,
+          autoExtract: settings.autoExtract,
+        });
+        sendResponse({ ok: true, data });
+      } catch (err) {
+        sendResponse({ ok: false, error: err.message });
+      }
     });
     return true;
   }
