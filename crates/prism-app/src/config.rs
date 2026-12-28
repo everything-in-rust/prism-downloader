@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 #[serde(default)]
 pub struct AppConfig {
     pub setup_complete: bool,
+    pub extension_connected: bool,
     pub autopilot_enabled: bool,
     pub download_dir: PathBuf,
     pub connections: usize,
@@ -20,6 +21,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             setup_complete: false,
+            extension_connected: false,
             autopilot_enabled: true,
             download_dir: default_download_dir(),
             connections: 8,
@@ -173,15 +175,19 @@ impl AppConfig {
             let Some(profile) = std::env::var_os("USERPROFILE") else {
                 return;
             };
-            let shortcut_path = PathBuf::from(profile)
-                .join("Desktop")
-                .join("Prism Downloader.url");
+            let desktop = PathBuf::from(profile).join("Desktop");
+            let url_path = desktop.join("Prism Downloader.url");
+            let lnk_path = desktop.join("Prism Downloader.lnk");
             if self.desktop_shortcut {
-                if let Ok(exe) = std::env::current_exe() {
-                    write_windows_url_shortcut(&shortcut_path, &exe);
+                // If the installer already created a native .lnk shortcut, remove any legacy .url duplicate.
+                if lnk_path.exists() {
+                    let _ = fs::remove_file(&url_path);
+                } else if let Ok(exe) = std::env::current_exe() {
+                    write_windows_url_shortcut(&url_path, &exe);
                 }
             } else {
-                let _ = fs::remove_file(&shortcut_path);
+                let _ = fs::remove_file(&url_path);
+                let _ = fs::remove_file(&lnk_path);
             }
         }
 
@@ -239,7 +245,13 @@ impl AppConfig {
 #[cfg(windows)]
 fn write_windows_url_shortcut(shortcut_path: &Path, exe: &Path) {
     let exe_path = exe.to_string_lossy();
-    let file_url = format!("file:///{}", exe_path.replace('\\', "/"));
+    // Properly percent-encode spaces and `#`/`%` so paths like `Prism Downloader\prism-app.exe` launch cleanly.
+    let encoded = exe_path
+        .replace('%', "%25")
+        .replace('\\', "/")
+        .replace(' ', "%20")
+        .replace('#', "%23");
+    let file_url = format!("file:///{encoded}");
     let contents = format!(
         "[InternetShortcut]\r\nURL={file_url}\r\nIconIndex=0\r\nIconFile={exe_path}\r\n"
     );

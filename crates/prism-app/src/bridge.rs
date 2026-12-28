@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::Arc;
 
 use serde::Deserialize;
@@ -23,7 +23,9 @@ pub fn spawn_bridge(
     manager: DownloadManager,
     rt: &tokio::runtime::Handle,
     online: Arc<AtomicBool>,
+    extension_seen: Arc<AtomicBool>,
     show_requested: Arc<AtomicBool>,
+    native_hwnd: Arc<AtomicIsize>,
     wake_ctx: eframe::egui::Context,
 ) {
     rt.spawn(async move {
@@ -44,10 +46,12 @@ pub fn spawn_bridge(
             match listener.accept().await {
                 Ok((stream, _addr)) => {
                     let mgr = manager.clone();
+                    let ext_flag = extension_seen.clone();
                     let show_flag = show_requested.clone();
+                    let hwnd = native_hwnd.clone();
                     let ctx = wake_ctx.clone();
                     tokio::spawn(async move {
-                        let _ = handle_connection(stream, mgr, show_flag, ctx).await;
+                        let _ = handle_connection(stream, mgr, ext_flag, show_flag, hwnd, ctx).await;
                     });
                 }
                 Err(err) => {
@@ -58,10 +62,13 @@ pub fn spawn_bridge(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_connection(
     mut stream: TcpStream,
     manager: DownloadManager,
+    extension_seen: Arc<AtomicBool>,
     show_requested: Arc<AtomicBool>,
+    native_hwnd: Arc<AtomicIsize>,
     wake_ctx: eframe::egui::Context,
 ) -> std::io::Result<()> {
     let mut buf = Vec::with_capacity(4096);
@@ -79,32 +86,54 @@ async fn handle_connection(
             break;
         }
         if buf.len() > 64 * 1024 {
-            send_json(&mut stream, 431, "Request Header Fields Too Large", r#"{"error":"headers too large"}"#).await?;
+            send_json(
+                &mut stream,
+                431,
+                "Request Header Fields Too Large",
+                r#"{"error":"headers too large"}"#,
+            )
+            .await?;
             return Ok(());
         }
     }
 
-    let (method, path, content_length) = {
+    let (method, full_path, content_length, is_ext_header) = {
         let header_str = String::from_utf8_lossy(&buf[..header_end]);
         let mut lines = header_str.lines();
         let request_line = lines.next().unwrap_or("");
         let mut parts = request_line.split_whitespace();
         let method = parts.next().unwrap_or("").to_string();
-        let path = parts.next().unwrap_or("").to_string();
+        let full_path = parts.next().unwrap_or("").to_string();
 
-        let content_length = lines
-            .find_map(|line| {
-                let (k, v) = line.split_once(':')?;
-                if k.trim().eq_ignore_ascii_case("content-length") {
-                    v.trim().parse::<usize>().ok()
-                } else {
-                    None
+        let mut content_length = 0usize;
+        let mut is_ext_header = false;
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                let key = k.trim();
+                let val = v.trim();
+                if key.eq_ignore_ascii_case("content-length") {
+                    content_length = val.parse::<usize>().ok().unwrap_or(0);
+                } else if key.eq_ignore_ascii_case("x-prism-extension") && val == "1" {
+                    is_ext_header = true;
                 }
-            })
-            .unwrap_or(0);
+            }
+        }
 
-        (method, path, content_length)
+        (method, full_path, content_length, is_ext_header)
     };
+
+    let (route, query) = match full_path.split_once('?') {
+        Some((r, q)) => (r, q),
+        None => (full_path.as_str(), ""),
+    };
+
+    // Detect the browser extension connecting via explicit header, `?ext=1`, or real download handoff.
+    if is_ext_header || query.contains("ext=1") {
+        let was_seen = extension_seen.swap(true, Ordering::Relaxed);
+        if !was_seen {
+            wake_ctx.request_repaint();
+        }
+    }
 
     let body_start = header_end + 4;
     while buf.len() < body_start + content_length {
@@ -116,12 +145,12 @@ async fn handle_connection(
     }
     let body = &buf[body_start..buf.len().min(body_start + content_length)];
 
-    match (method.as_str(), path.as_str()) {
+    match (method.as_str(), route) {
         ("OPTIONS", _) => {
             let resp = "HTTP/1.1 204 No Content\r\n\
                         Access-Control-Allow-Origin: *\r\n\
                         Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
-                        Access-Control-Allow-Headers: Content-Type\r\n\
+                        Access-Control-Allow-Headers: Content-Type, X-Prism-Extension\r\n\
                         Content-Length: 0\r\n\
                         Connection: close\r\n\r\n";
             stream.write_all(resp.as_bytes()).await?;
@@ -131,7 +160,7 @@ async fn handle_connection(
             let json = serde_json::json!({
                 "ok": true,
                 "app": "prism-downloader",
-                "version": "0.1.0",
+                "version": "0.2.0",
                 "autopilot_enabled": cfg.autopilot_enabled,
                 "connections": cfg.connections,
                 "auto_extract_zip": cfg.auto_extract_zip,
@@ -155,15 +184,16 @@ async fn handle_connection(
                     || req.url.starts_with("https://")
                     || req.url.to_ascii_lowercase().starts_with("magnet:?") =>
             {
+                extension_seen.store(true, Ordering::Relaxed);
                 let entry = manager.enqueue(NewDownloadRequest {
                     url: req.url,
                     filename: req.filename,
                     connections: req.connections,
                     auto_extract: req.auto_extract,
                 });
-                // Pop Prism to the foreground immediately when the browser hands off a download!
+                // Pop Prism to the foreground immediately (even when hidden in tray!).
                 show_requested.store(true, Ordering::Relaxed);
-                wake_ctx.request_repaint();
+                crate::restore_native_window(&native_hwnd, &wake_ctx);
 
                 let json = serde_json::to_string(&entry).unwrap_or_else(|_| "{}".into());
                 send_json(&mut stream, 201, "Created", &json).await?;

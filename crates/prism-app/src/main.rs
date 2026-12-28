@@ -7,7 +7,7 @@ mod manager;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::time::Duration;
@@ -70,7 +70,9 @@ struct PrismApp {
     _runtime: tokio::runtime::Runtime,
     manager: DownloadManager,
     bridge_online: Arc<AtomicBool>,
+    extension_seen: Arc<AtomicBool>,
     show_requested: Arc<AtomicBool>,
+    native_hwnd: Arc<AtomicIsize>,
     config: AppConfig,
     draft_dir: String,
     url_input: String,
@@ -87,12 +89,14 @@ impl PrismApp {
     fn new(cc: &eframe::CreationContext<'_>, instance_listener: Option<TcpListener>) -> Self {
         apply_prism_theme(&cc.egui_ctx);
 
+        let native_hwnd = Arc::new(AtomicIsize::new(extract_native_hwnd(cc)));
         let logo_tex = load_logo_texture(&cc.egui_ctx);
-        let tray = create_system_tray(cc.egui_ctx.clone());
+        let tray = create_system_tray(cc.egui_ctx.clone(), native_hwnd.clone());
 
         let show_requested = Arc::new(AtomicBool::new(false));
         if let Some(listener) = instance_listener {
             let flag = show_requested.clone();
+            let hwnd = native_hwnd.clone();
             let wake_ctx = cc.egui_ctx.clone();
             std::thread::spawn(move || {
                 for stream in listener.incoming().flatten() {
@@ -100,16 +104,19 @@ impl PrismApp {
                     let mut buf = [0u8; 16];
                     let _ = s.read(&mut buf);
                     flag.store(true, Ordering::Relaxed);
-                    wake_ctx.request_repaint();
+                    restore_native_window(&hwnd, &wake_ctx);
                 }
             });
         }
 
         let config = AppConfig::load();
-        let initial_view = if config.setup_complete {
-            ViewMode::Autopilot
+        // STRICT setup gate: users cannot enter the main app until both setup & browser extension are done.
+        let (initial_view, initial_step) = if config.setup_complete && config.extension_connected {
+            (ViewMode::Autopilot, SetupStep::Preferences)
+        } else if config.setup_complete {
+            (ViewMode::Setup, SetupStep::Browser)
         } else {
-            ViewMode::Setup
+            (ViewMode::Setup, SetupStep::Preferences)
         };
         let draft_dir = config.download_dir.to_string_lossy().to_string();
 
@@ -121,11 +128,14 @@ impl PrismApp {
 
         let manager = DownloadManager::new(handle.clone(), config.clone());
         let bridge_online = Arc::new(AtomicBool::new(false));
+        let extension_seen = Arc::new(AtomicBool::new(config.extension_connected));
         bridge::spawn_bridge(
             manager.clone(),
             &handle,
             bridge_online.clone(),
+            extension_seen.clone(),
             show_requested.clone(),
+            native_hwnd.clone(),
             cc.egui_ctx.clone(),
         );
 
@@ -133,13 +143,15 @@ impl PrismApp {
             _runtime: runtime,
             manager,
             bridge_online,
+            extension_seen,
             show_requested,
+            native_hwnd,
             config,
             draft_dir,
             url_input: String::new(),
             ext_feedback: None,
             view: initial_view,
-            setup_step: SetupStep::Preferences,
+            setup_step: initial_step,
             tab: FilterTab::All,
             logo_tex,
             tray,
@@ -149,7 +161,7 @@ impl PrismApp {
 
     fn handle_tray_and_close(&mut self, ctx: &egui::Context) {
         if self.show_requested.swap(false, Ordering::Relaxed) {
-            restore_window(ctx);
+            restore_native_window(&self.native_hwnd, ctx);
         }
 
         if ctx.input(|i| i.viewport().close_requested())
@@ -158,7 +170,7 @@ impl PrismApp {
             && self.tray.is_some()
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            hide_native_window(&self.native_hwnd, ctx);
         }
 
         let Some(tray) = &self.tray else {
@@ -196,7 +208,7 @@ impl PrismApp {
         }
 
         if should_restore {
-            restore_window(ctx);
+            restore_native_window(&self.native_hwnd, ctx);
         }
         if clicked_toggle {
             self.toggle_autopilot();
@@ -204,6 +216,7 @@ impl PrismApp {
         if clicked_quit {
             self.quitting = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            std::process::exit(0);
         }
     }
 
@@ -217,6 +230,7 @@ impl PrismApp {
 
     fn complete_setup(&mut self) {
         self.config.setup_complete = true;
+        self.config.extension_connected = true;
         self.config.autopilot_enabled = true;
         self.persist_config();
         self.view = ViewMode::Autopilot;
@@ -428,7 +442,7 @@ impl PrismApp {
         .min_size(Vec2::new(ui.available_width(), 38.0));
 
         if ui.add(cta).clicked() {
-            self.config.setup_complete = true;
+            // Save user preferences, but keep `setup_complete = false` until the browser extension connects!
             self.config.autopilot_enabled = true;
             self.persist_config();
             self.ext_feedback = None;
@@ -558,18 +572,40 @@ impl PrismApp {
                 .color(TEXT_SECONDARY),
         );
 
-        ui.add_space(14.0);
-        ui.label(
-            RichText::new(if online {
-                "Tip: A quick setup tab will open in your browser once loaded. You can close Prism anytime—it stays in the system tray."
-            } else {
-                "Note: Port 41920 is busy right now. Close any other Prism window to connect."
-            })
-            .size(12.0)
-            .color(if online { TEXT_MUTED } else { STATUS_ERR }),
-        );
+        let ext_connected = self.extension_seen.load(Ordering::Relaxed);
 
-        ui.add_space(18.0);
+        ui.add_space(14.0);
+        // Live verification indicator for strict browser extension setup
+        let (status_color, status_msg) = if !online {
+            (
+                STATUS_ERR,
+                "Port 41920 is busy. Close any other Prism window to connect your browser.",
+            )
+        } else if ext_connected {
+            (
+                STATUS_OK,
+                "Browser extension connected! Click Finish & open Prism to start.",
+            )
+        } else {
+            (
+                STATUS_WARN,
+                "Waiting for browser extension... Load the folder in Steps 1–4 and Prism will detect it automatically.",
+            )
+        };
+        egui::Frame::none()
+            .fill(BG_CONTROL)
+            .stroke(Stroke::new(1.0_f32, status_color))
+            .rounding(Rounding::same(8.0))
+            .inner_margin(egui::Margin::symmetric(12.0, 9.0))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), egui::Sense::hover());
+                    ui.painter().circle_filled(dot_rect.center(), 4.0, status_color);
+                    ui.label(RichText::new(status_msg).size(12.0).color(TEXT_PRIMARY));
+                });
+            });
+
+        ui.add_space(16.0);
         ui.horizontal(|ui| {
             if ui
                 .add(
@@ -585,17 +621,22 @@ impl PrismApp {
             }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let btn_label = if ext_connected {
+                    "Finish & open Prism"
+                } else {
+                    "Connect extension to continue"
+                };
                 let done_btn = egui::Button::new(
-                    RichText::new("Finish & open Prism")
+                    RichText::new(btn_label)
                         .size(13.5)
                         .strong()
-                        .color(ACCENT_INK),
+                        .color(if ext_connected { ACCENT_INK } else { TEXT_MUTED }),
                 )
-                .fill(ACCENT)
+                .fill(if ext_connected { ACCENT } else { BG_CONTROL })
                 .rounding(Rounding::same(7.0))
-                .min_size(Vec2::new(172.0, 36.0));
+                .min_size(Vec2::new(208.0, 36.0));
 
-                if ui.add(done_btn).clicked() {
+                if ui.add_enabled(ext_connected, done_btn).clicked() {
                     self.complete_setup();
                 }
             });
@@ -1141,13 +1182,70 @@ fn load_window_icon() -> Option<egui::IconData> {
     })
 }
 
-fn restore_window(ctx: &egui::Context) {
+fn extract_native_hwnd(cc: &eframe::CreationContext<'_>) -> isize {
+    #[cfg(windows)]
+    {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        if let Ok(handle) = cc.window_handle() {
+            if let RawWindowHandle::Win32(win32) = handle.as_raw() {
+                return win32.hwnd.get();
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cc;
+    }
+    0
+}
+
+pub fn restore_native_window(hwnd: &Arc<AtomicIsize>, ctx: &egui::Context) {
+    #[cfg(windows)]
+    {
+        let raw = hwnd.load(Ordering::Relaxed);
+        if raw != 0 {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+            };
+            unsafe {
+                let h = raw as windows_sys::Win32::Foundation::HWND;
+                ShowWindow(h, SW_SHOW);
+                ShowWindow(h, SW_RESTORE);
+                SetForegroundWindow(h);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd;
+    }
     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    ctx.request_repaint();
 }
 
-fn create_system_tray(ctx: egui::Context) -> Option<TrayHandle> {
+fn hide_native_window(hwnd: &Arc<AtomicIsize>, ctx: &egui::Context) {
+    #[cfg(windows)]
+    {
+        let raw = hwnd.load(Ordering::Relaxed);
+        if raw != 0 {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+            unsafe {
+                let h = raw as windows_sys::Win32::Foundation::HWND;
+                ShowWindow(h, SW_HIDE);
+            }
+            return;
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd;
+    }
+    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+}
+
+fn create_system_tray(ctx: egui::Context, native_hwnd: Arc<AtomicIsize>) -> Option<TrayHandle> {
     let img = image::load_from_memory(LOGO_BYTES)
         .ok()?
         .resize_exact(32, 32, image::imageops::FilterType::Lanczos3)
@@ -1171,15 +1269,43 @@ fn create_system_tray(ctx: egui::Context) -> Option<TrayHandle> {
 
     let (tray_tx, tray_rx) = mpsc::channel();
     let wake_tray = ctx.clone();
+    let tray_hwnd = native_hwnd.clone();
     TrayIconEvent::set_event_handler(Some(move |event| {
+        let should_open = matches!(
+            event,
+            TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } | TrayIconEvent::DoubleClick {
+                button: MouseButton::Left,
+                ..
+            }
+        );
         let _ = tray_tx.send(event);
-        wake_tray.request_repaint();
+        if should_open {
+            restore_native_window(&tray_hwnd, &wake_tray);
+        } else {
+            wake_tray.request_repaint();
+        }
     }));
 
     let (menu_tx, menu_rx) = mpsc::channel();
-    MenuEvent::set_event_handler(Some(move |event| {
+    let open_id_handler = open_id.clone();
+    let quit_id_handler = quit_id.clone();
+    let menu_hwnd = native_hwnd;
+    MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+        let is_open = event.id == open_id_handler;
+        let is_quit = event.id == quit_id_handler;
         let _ = menu_tx.send(event);
-        ctx.request_repaint();
+        if is_open {
+            restore_native_window(&menu_hwnd, &ctx);
+        } else if is_quit {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            std::process::exit(0);
+        } else {
+            ctx.request_repaint();
+        }
     }));
 
     let tray = TrayIconBuilder::new()

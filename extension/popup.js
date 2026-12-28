@@ -62,8 +62,8 @@ addForm.addEventListener("submit", (e) => {
 async function refresh() {
   try {
     const [healthRes, listRes] = await Promise.all([
-      fetch(`${PRISM_BASE}/api/health`),
-      fetch(`${PRISM_BASE}/api/downloads`),
+      fetch(`${PRISM_BASE}/api/health?ext=1`, { headers: { "X-Prism-Extension": "1" } }),
+      fetch(`${PRISM_BASE}/api/downloads?ext=1`, { headers: { "X-Prism-Extension": "1" } }),
     ]);
     if (!healthRes.ok || !listRes.ok) throw new Error("offline");
 

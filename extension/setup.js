@@ -100,18 +100,21 @@ editRulesBtn.addEventListener("click", () => {
 
 async function checkBridge() {
   try {
-    const res = await fetch(`${PRISM_BASE}/api/health`);
+    const res = await fetch(`${PRISM_BASE}/api/health?ext=1`, {
+      headers: { "X-Prism-Extension": "1" },
+    });
     if (res.ok) {
-      bridgeLine.textContent = "Prism desktop app is running and ready.";
+      bridgeLine.textContent = "Prism desktop app is linked and verified!";
       bridgeLine.className = "bridge-line ok";
       return;
     }
   } catch {
     // Offline
   }
-  bridgeLine.textContent = "Prism desktop app isn't open yet. Open it anytime to enable acceleration.";
+  bridgeLine.textContent = "Waiting for Prism desktop app — open it to complete linking.";
   bridgeLine.className = "bridge-line";
 }
 
 loadCurrent();
 checkBridge();
+setInterval(checkBridge, 1500);

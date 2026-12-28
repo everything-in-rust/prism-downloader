@@ -54,7 +54,10 @@ async function fetchPrismHealth() {
   try {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 900);
-    const res = await fetch(`${PRISM_BASE}/api/health`, { signal: controller.signal });
+    const res = await fetch(`${PRISM_BASE}/api/health?ext=1`, {
+      signal: controller.signal,
+      headers: { "X-Prism-Extension": "1" },
+    });
     clearTimeout(timer);
     if (!res.ok) return null;
     return res.json();
@@ -64,9 +67,12 @@ async function fetchPrismHealth() {
 }
 
 async function sendToPrism({ url, filename, referrer, connections, autoExtract }) {
-  const res = await fetch(`${PRISM_BASE}/api/downloads`, {
+  const res = await fetch(`${PRISM_BASE}/api/downloads?ext=1`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: {
+      "Content-Type": "application/json",
+      "X-Prism-Extension": "1",
+    },
     body: JSON.stringify({
       url,
       filename: filename || null,
@@ -81,6 +87,11 @@ async function sendToPrism({ url, filename, referrer, connections, autoExtract }
   return res.json();
 }
 
+function scheduleHeartbeat() {
+  chrome.alarms.create("prism-heartbeat", { periodInMinutes: 0.5 });
+  fetchPrismHealth();
+}
+
 chrome.runtime.onInstalled.addListener((details) => {
   chrome.contextMenus.create({
     id: "prism-download-link",
@@ -88,10 +99,22 @@ chrome.runtime.onInstalled.addListener((details) => {
     contexts: ["link", "video", "audio", "image", "page"],
   });
 
+  scheduleHeartbeat();
+
   if (details.reason === "install") {
     chrome.tabs.create({ url: chrome.runtime.getURL("setup.html") });
   }
 });
+
+chrome.runtime.onStartup.addListener(scheduleHeartbeat);
+chrome.alarms.onAlarm.addListener((alarm) => {
+  if (alarm.name === "prism-heartbeat") {
+    fetchPrismHealth();
+  }
+});
+
+// Immediate ping whenever the service worker wakes up.
+fetchPrismHealth();
 
 chrome.contextMenus.onClicked.addListener(async (info) => {
   if (info.menuItemId !== "prism-download-link") return;
