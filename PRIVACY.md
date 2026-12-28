@@ -1,7 +1,7 @@
 # Privacy Policy — Prism Downloader
 
 **Effective date:** December 27, 2026  
-**Publisher:** Everything in Rust (`https://github.com/everything-in-rust`)  
+**Publisher:** Open Sorcerer Lab (`https://github.com/open-sorcerer-lab`)  
 **Applies to:** `prism-app` (desktop application), `prism-cli` (command-line tool), and the Prism Downloader browser extension (Manifest V3).
 
 ---
@@ -14,7 +14,7 @@ Prism Downloader is built to run **entirely on your own device**. We do not oper
 
 ## 1. Data We Collect
 
-**We do not collect any personal data.** Specifically, Prism Downloader does **not** send any of the following to Everything in Rust or any third-party analytics/ad service:
+**We do not collect any personal data.** Specifically, Prism Downloader does **not** send any of the following to Open Sorcerer Lab or any third-party analytics/ad service:
 
 - Browsing history or visited URLs
 - Downloaded URLs, filenames, or file contents
@@ -96,7 +96,7 @@ You have full control over all data stored by Prism Downloader. To delete everyt
 - Downloads use **TLS** (`rustls`) for HTTPS connections.
 - Parallel ZIP extraction enforces path-traversal ("zip-slip") protection via `enclosed_name`.
 - Optional **SHA-256** verification is supported in `prism-core` / `prism-cli`, and official GitHub Releases publish `SHA256SUMS.txt` checksums.
-- All source code is open and auditable under the MIT License at `https://github.com/everything-in-rust/prism-downloader`.
+- All source code is open and auditable under the MIT License at `https://github.com/open-sorcerer-lab/prism-downloader`.
 
 ---
 
@@ -115,4 +115,4 @@ If a future version changes how data is handled (for example, adding optional fe
 ## 10. Contact
 
 For privacy questions, security reports, or feedback, please open an issue at:  
-**https://github.com/everything-in-rust/prism-downloader/issues**
+**https://github.com/open-sorcerer-lab/prism-downloader/issues**

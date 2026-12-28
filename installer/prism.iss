@@ -3,8 +3,8 @@
 
 #define MyAppName "Prism Downloader"
 #define MyAppVersion "0.1.0"
-#define MyAppPublisher "Everything in Rust"
-#define MyAppURL "https://github.com/everything-in-rust/prism-downloader"
+#define MyAppPublisher "Open Sorcerer Lab"
+#define MyAppURL "https://github.com/open-sorcerer-lab/prism-downloader"
 #define MyAppExeName "prism-app.exe"
 
 [Setup]
