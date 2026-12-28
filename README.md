@@ -27,7 +27,7 @@
 
 Regular users **do not** need to install Rust. Grab a ready-to-run build for your OS:
 
-| Platform | Direct Download (Build Artifact) | How to install |
+| Platform | Direct Download | How to install |
 | --- | --- | --- |
 | **Windows (x64)** | [**prism-downloader-windows-x64.zip**](https://github.com/open-sorcerer-lab/prism-downloader/releases/download/v0.2.0/prism-downloader-windows-x64.zip) | Unzip and run `prism-downloader-setup-windows-x64.exe` (or run `prism-app.exe` directly). |
 | **macOS (Apple Silicon)** | [**prism-downloader-macos-arm64.zip**](https://github.com/open-sorcerer-lab/prism-downloader/releases/download/v0.2.0/prism-downloader-macos-arm64.zip) | Unzip, open `prism-downloader-macos-arm64.dmg`, and drag **Prism Downloader** into **Applications**. |
