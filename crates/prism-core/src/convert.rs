@@ -139,6 +139,7 @@ pub fn convert_file(input: &Path, target_ext: &str, output: Option<&Path>) -> Re
     }
 
     cmd.arg(&out_path);
+    tools::hide_console(&mut cmd);
     let output_res = cmd.output()?;
     if !output_res.status.success() {
         let stderr = String::from_utf8_lossy(&output_res.stderr);

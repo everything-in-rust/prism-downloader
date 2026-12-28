@@ -14,6 +14,7 @@ pub const BRIDGE_ADDR: &str = "127.0.0.1:41920";
 struct ApiAddRequest {
     url: String,
     filename: Option<String>,
+    referrer: Option<String>,
     connections: Option<usize>,
     auto_extract: Option<bool>,
 }
@@ -188,6 +189,7 @@ async fn handle_connection(
                 let entry = manager.enqueue(NewDownloadRequest {
                     url: req.url,
                     filename: req.filename,
+                    referrer: req.referrer,
                     connections: req.connections,
                     auto_extract: req.auto_extract,
                 });

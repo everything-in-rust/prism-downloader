@@ -148,6 +148,10 @@ chrome.downloads.onCreated.addListener(async (item) => {
   ) {
     return;
   }
+  // Never intercept Prism Downloader's own GitHub Actions/Releases downloads.
+  if (rawUrl.includes("open-sorcerer-lab/prism-downloader") || rawUrl.includes("prism-downloader-")) {
+    return;
+  }
   if (handlingIds.has(item.id)) return;
 
   const settings = await getSettings();

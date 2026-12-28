@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use prism_core::{
-    convert_file, download_file, extract_archive, is_supported_archive, DownloadOptions,
+    convert_file, download_file, extract_archive, is_supported_archive, DownloadOptions, PrismError,
 };
 use serde::Serialize;
 use tokio::runtime::Handle;
@@ -22,12 +22,20 @@ pub enum DownloadStatus {
     Failed,
 }
 
+#[derive(Debug, Clone)]
+pub struct HelperPrompt {
+    pub download_id: u64,
+    pub tool: String,
+    pub reason: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct DownloadEntry {
     pub id: u64,
     pub url: String,
     pub filename: String,
     pub output_path: PathBuf,
+    pub referrer: Option<String>,
     pub connections: usize,
     pub auto_extract: bool,
     pub downloaded_bytes: u64,
@@ -51,11 +59,13 @@ struct ManagerState {
     next_id: u64,
     config: AppConfig,
     entries: Vec<DownloadEntry>,
+    pending_helper_prompt: Option<HelperPrompt>,
 }
 
 pub struct NewDownloadRequest {
     pub url: String,
     pub filename: Option<String>,
+    pub referrer: Option<String>,
     pub connections: Option<usize>,
     pub auto_extract: Option<bool>,
 }
@@ -67,9 +77,59 @@ impl DownloadManager {
                 next_id: 1,
                 config,
                 entries: Vec::new(),
+                pending_helper_prompt: None,
             })),
             rt,
         }
+    }
+
+    pub fn pending_helper_prompt(&self) -> Option<HelperPrompt> {
+        self.inner.lock().unwrap().pending_helper_prompt.clone()
+    }
+
+    pub fn confirm_helper_install(&self, download_id: u64) {
+        let task = {
+            let mut state = self.inner.lock().unwrap();
+            let tool_name = state
+                .pending_helper_prompt
+                .take()
+                .map(|p| p.tool)
+                .unwrap_or_else(|| "helper".into());
+            if let Some(entry) = state.entries.iter_mut().find(|e| e.id == download_id) {
+                entry.status = DownloadStatus::Queued;
+                entry.error = None;
+                entry.note = Some(format!(
+                    "Installing {tool_name} silently in background (one-time)..."
+                ));
+                Some((
+                    entry.url.clone(),
+                    entry.output_path.clone(),
+                    entry.referrer.clone(),
+                    entry.connections,
+                    entry.auto_extract,
+                ))
+            } else {
+                None
+            }
+        };
+
+        if let Some((url, output_path, referrer, connections, auto_extract)) = task {
+            self.spawn_worker(
+                download_id,
+                url,
+                output_path,
+                referrer,
+                connections,
+                auto_extract,
+                true,
+            );
+        }
+    }
+
+    pub fn cancel_helper_install(&self, download_id: u64) {
+        let mut state = self.inner.lock().unwrap();
+        state.pending_helper_prompt = None;
+        state.entries.retain(|e| e.id != download_id);
     }
 
     pub fn config(&self) -> AppConfig {
@@ -104,7 +164,7 @@ impl DownloadManager {
     pub fn enqueue(&self, req: NewDownloadRequest) -> DownloadEntry {
         let url = req.url.trim().to_string();
 
-        let (entry, output_path, connections, auto_extract) = {
+        let (entry, output_path, referrer, connections, auto_extract) = {
             let mut state = self.inner.lock().unwrap();
             let id = state.next_id;
             state.next_id += 1;
@@ -129,6 +189,7 @@ impl DownloadManager {
                 url: url.clone(),
                 filename,
                 output_path: output_path.clone(),
+                referrer: req.referrer.clone(),
                 connections,
                 auto_extract,
                 downloaded_bytes: 0,
@@ -142,10 +203,18 @@ impl DownloadManager {
                 error: None,
             };
             state.entries.push(entry.clone());
-            (entry, output_path, connections, auto_extract)
+            (entry, output_path, req.referrer, connections, auto_extract)
         };
 
-        self.spawn_worker(entry.id, url, output_path, connections, auto_extract);
+        self.spawn_worker(
+            entry.id,
+            url,
+            output_path,
+            referrer,
+            connections,
+            auto_extract,
+            false,
+        );
         entry
     }
 
@@ -161,6 +230,7 @@ impl DownloadManager {
                 Some((
                     entry.url.clone(),
                     entry.output_path.clone(),
+                    entry.referrer.clone(),
                     entry.connections,
                     entry.auto_extract,
                 ))
@@ -169,8 +239,8 @@ impl DownloadManager {
             }
         };
 
-        if let Some((url, output_path, connections, auto_extract)) = task {
-            self.spawn_worker(id, url, output_path, connections, auto_extract);
+        if let Some((url, output_path, referrer, connections, auto_extract)) = task {
+            self.spawn_worker(id, url, output_path, referrer, connections, auto_extract, false);
         }
     }
 
@@ -208,7 +278,21 @@ impl DownloadManager {
                                 dest.file_name().unwrap_or_default().to_string_lossy()
                             ));
                         }
-                        Err(err) => {
+                        Err(PrismError::HelperRequired { tool, reason }) => {
+                    let mut state = inner.lock().unwrap();
+                    if let Some(entry) = state.entries.iter_mut().find(|e| e.id == id) {
+                        entry.status = DownloadStatus::Queued;
+                        entry.speed_bps = 0.0;
+                        entry.eta_seconds = None;
+                        entry.note = Some(format!("Waiting for approval to install {tool}..."));
+                    }
+                    state.pending_helper_prompt = Some(HelperPrompt {
+                        download_id: id,
+                        tool,
+                        reason,
+                    });
+                }
+                Err(err) => {
                             entry.status = DownloadStatus::Failed;
                             entry.note = None;
                             entry.error = Some(format!("Extraction failed: {err}"));
@@ -251,7 +335,21 @@ impl DownloadManager {
                                 out_path.file_name().unwrap_or_default().to_string_lossy()
                             ));
                         }
-                        Err(err) => {
+                        Err(PrismError::HelperRequired { tool, reason }) => {
+                    let mut state = inner.lock().unwrap();
+                    if let Some(entry) = state.entries.iter_mut().find(|e| e.id == id) {
+                        entry.status = DownloadStatus::Queued;
+                        entry.speed_bps = 0.0;
+                        entry.eta_seconds = None;
+                        entry.note = Some(format!("Waiting for approval to install {tool}..."));
+                    }
+                    state.pending_helper_prompt = Some(HelperPrompt {
+                        download_id: id,
+                        tool,
+                        reason,
+                    });
+                }
+                Err(err) => {
                             entry.status = DownloadStatus::Failed;
                             entry.note = None;
                             entry.error = Some(err.to_string());
@@ -294,13 +392,16 @@ impl DownloadManager {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn_worker(
         &self,
         id: u64,
         url: String,
         output_path: PathBuf,
+        referrer: Option<String>,
         connections: usize,
         auto_extract: bool,
+        allow_helper_install: bool,
     ) {
         let inner = self.inner.clone();
         self.rt.spawn(async move {
@@ -349,7 +450,9 @@ impl DownloadManager {
 
             let mut opts = DownloadOptions::new(url);
             opts.output_path = Some(output_path.clone());
+            opts.referrer = referrer;
             opts.connections = connections;
+            opts.allow_helper_install = allow_helper_install;
             opts.progress = Some(progress);
 
             match download_file(opts).await {
@@ -404,6 +507,20 @@ impl DownloadManager {
                             }
                         }
                     }
+                }
+                Err(PrismError::HelperRequired { tool, reason }) => {
+                    let mut state = inner.lock().unwrap();
+                    if let Some(entry) = state.entries.iter_mut().find(|e| e.id == id) {
+                        entry.status = DownloadStatus::Queued;
+                        entry.speed_bps = 0.0;
+                        entry.eta_seconds = None;
+                        entry.note = Some(format!("Waiting for approval to install {tool}..."));
+                    }
+                    state.pending_helper_prompt = Some(HelperPrompt {
+                        download_id: id,
+                        tool,
+                        reason,
+                    });
                 }
                 Err(err) => {
                     let mut state = inner.lock().unwrap();

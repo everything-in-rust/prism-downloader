@@ -249,6 +249,7 @@ impl PrismApp {
         self.manager.enqueue(NewDownloadRequest {
             url,
             filename: None,
+            referrer: None,
             connections: Some(self.config.connections),
             auto_extract: Some(self.config.auto_extract_zip),
         });
@@ -364,6 +365,65 @@ impl eframe::App for PrismApp {
                 ViewMode::Settings => self.render_settings(ui, online),
                 _ => self.render_autopilot(ui),
             });
+
+        // Clean, non-scary in-app confirmation popup before installing any optional helper (e.g. yt-dlp / aria2c)
+        if let Some(prompt) = self.manager.pending_helper_prompt() {
+            egui::Window::new(format!("Install {} helper?", prompt.tool))
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .frame(
+                    egui::Frame::none()
+                        .fill(BG_SURFACE)
+                        .stroke(Stroke::new(1.0_f32, ACCENT))
+                        .rounding(Rounding::same(12.0))
+                        .inner_margin(egui::Margin::same(22.0)),
+                )
+                .show(ctx, |ui| {
+                    ui.set_max_width(390.0);
+                    ui.label(
+                        RichText::new(prompt.reason)
+                            .size(13.0)
+                            .color(TEXT_SECONDARY),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(
+                            "It installs silently in the background with no terminal window, and your download starts automatically right after.",
+                        )
+                        .size(12.0)
+                        .color(TEXT_MUTED),
+                    );
+                    ui.add_space(16.0);
+                    ui.horizontal(|ui| {
+                        let cancel_btn = egui::Button::new(
+                            RichText::new("Cancel").size(13.0).color(TEXT_SECONDARY),
+                        )
+                        .fill(BG_CONTROL)
+                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                        .rounding(Rounding::same(7.0))
+                        .min_size(Vec2::new(88.0, 34.0));
+                        if ui.add(cancel_btn).clicked() {
+                            self.manager.cancel_helper_install(prompt.download_id);
+                        }
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let ok_btn = egui::Button::new(
+                                RichText::new("Yes, install & download")
+                                    .size(13.0)
+                                    .strong()
+                                    .color(ACCENT_INK),
+                            )
+                            .fill(ACCENT)
+                            .rounding(Rounding::same(7.0))
+                            .min_size(Vec2::new(188.0, 34.0));
+                            if ui.add(ok_btn).clicked() {
+                                self.manager.confirm_helper_install(prompt.download_id);
+                            }
+                        });
+                    });
+                });
+        }
     }
 }
 

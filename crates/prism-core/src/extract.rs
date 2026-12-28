@@ -286,14 +286,15 @@ fn extract_single_bz2(archive_path: &Path, dest_dir: &Path) -> Result<ExtractRep
 fn extract_with_system_tool(archive_path: &Path, dest_dir: &Path) -> Result<ExtractReport> {
     fs::create_dir_all(dest_dir)?;
     for tool in ["7z", "7za"] {
-        let status = Command::new(tool)
-            .args([
-                "x",
-                "-y",
-                &format!("-o{}", dest_dir.to_string_lossy()),
-                &archive_path.to_string_lossy(),
-            ])
-            .status();
+        let mut cmd = Command::new(tool);
+        cmd.args([
+            "x",
+            "-y",
+            &format!("-o{}", dest_dir.to_string_lossy()),
+            &archive_path.to_string_lossy(),
+        ]);
+        crate::tools::hide_console(&mut cmd);
+        let status = cmd.status();
         if let Ok(s) = status {
             if s.success() {
                 return Ok(ExtractReport {

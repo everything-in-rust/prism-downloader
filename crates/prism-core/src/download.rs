@@ -7,7 +7,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use reqwest::header::{ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE, ETAG, RANGE};
+use reqwest::header::{
+    ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE, ETAG, RANGE, REFERER,
+};
 use reqwest::{Client, StatusCode};
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
@@ -29,6 +31,8 @@ pub struct DownloadOptions {
     pub min_segment_size: u64,
     pub max_retries: usize,
     pub expected_sha256: Option<String>,
+    pub referrer: Option<String>,
+    pub allow_helper_install: bool,
     pub progress: Option<ProgressCallback>,
 }
 
@@ -41,6 +45,8 @@ impl std::fmt::Debug for DownloadOptions {
             .field("min_segment_size", &self.min_segment_size)
             .field("max_retries", &self.max_retries)
             .field("expected_sha256", &self.expected_sha256)
+            .field("referrer", &self.referrer)
+            .field("allow_helper_install", &self.allow_helper_install)
             .field("progress", &self.progress.as_ref().map(|_| "<callback>"))
             .finish()
     }
@@ -55,6 +61,8 @@ impl DownloadOptions {
             min_segment_size: 512 * 1024, // 512 KiB minimum per segment / work-steal split
             max_retries: 4,
             expected_sha256: None,
+            referrer: None,
+            allow_helper_install: true,
             progress: None,
         }
     }
@@ -71,6 +79,7 @@ pub struct DownloadResult {
 
 #[derive(Debug)]
 struct RemoteMeta {
+    final_url: String,
     total_size: Option<u64>,
     supports_ranges: bool,
     etag: Option<String>,
@@ -100,13 +109,33 @@ pub async fn download_file(opts: DownloadOptions) -> Result<DownloadResult> {
         return download_with_ytdlp(opts).await;
     }
 
-    let client = Client::builder()
-        .user_agent(concat!("PrismDownloader/", env!("CARGO_PKG_VERSION")))
-        .connect_timeout(Duration::from_secs(20))
-        .build()?;
+    let mut client_builder = Client::builder()
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+        .connect_timeout(Duration::from_secs(20));
+
+    if let Some(ref_url) = opts.referrer.as_deref().filter(|s| !s.is_empty()) {
+        if let Ok(val) = reqwest::header::HeaderValue::from_str(ref_url) {
+            let mut headers = reqwest::header::HeaderMap::new();
+            headers.insert(REFERER, val);
+            client_builder = client_builder.default_headers(headers);
+        }
+    }
+    let client = client_builder.build()?;
 
     let meta = probe_remote(&client, trimmed).await?;
-    let output_path = resolve_output_path(trimmed, opts.output_path.as_deref(), &meta);
+    let effective_url = meta.final_url.clone();
+    let output_path = resolve_output_path(&effective_url, opts.output_path.as_deref(), &meta);
+
+    // Guard against servers returning tiny HTML error / anti-bot pages instead of the actual binary file.
+    if looks_like_binary_target(&output_path) && is_html_content_type(meta.content_type.as_deref()) {
+        return Err(PrismError::UnexpectedStatus {
+            status: 403,
+            url: format!(
+                "{} (server returned an HTML page instead of the file — it may require browser cookies/login or bot verification)",
+                effective_url
+            ),
+        });
+    }
 
     if let Some(parent) = output_path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -114,23 +143,26 @@ pub async fn download_file(opts: DownloadOptions) -> Result<DownloadResult> {
         }
     }
 
+    let mut effective_opts = opts.clone();
+    effective_opts.url = effective_url.clone();
+
     let (bytes_written, used_segments, stolen_segments) = match meta.total_size {
         Some(total_size)
             if meta.supports_ranges
-                && opts.connections > 1
-                && total_size >= opts.min_segment_size * 2 =>
+                && effective_opts.connections > 1
+                && total_size >= effective_opts.min_segment_size * 2 =>
         {
-            let max_segments = (total_size / opts.min_segment_size).max(1) as usize;
-            let connections = opts.connections.min(max_segments);
+            let max_segments = (total_size / effective_opts.min_segment_size).max(1) as usize;
+            let connections = effective_opts.connections.min(max_segments);
             info!(
-                url = %trimmed,
+                url = %effective_url,
                 total_size,
                 connections,
                 "Starting segmented download with dynamic work stealing"
             );
             let stolen = download_segmented(
                 &client,
-                &opts,
+                &effective_opts,
                 &output_path,
                 total_size,
                 connections,
@@ -141,11 +173,11 @@ pub async fn download_file(opts: DownloadOptions) -> Result<DownloadResult> {
         }
         total_size => {
             info!(
-                url = %trimmed,
+                url = %effective_url,
                 ?total_size,
                 "Using single-stream download (any format supported)"
             );
-            let written = download_single(&client, &opts, &output_path, total_size).await?;
+            let written = download_single(&client, &effective_opts, &output_path, total_size).await?;
             (written, 1, 0)
         }
     };
@@ -305,6 +337,12 @@ fn resolve_relative_url(base: &str, rel: &str) -> String {
 }
 
 async fn download_with_aria2(opts: DownloadOptions) -> Result<DownloadResult> {
+    if !opts.allow_helper_install && tools::resolve_tool("aria2c", "--version").is_none() {
+        return Err(PrismError::HelperRequired {
+            tool: "aria2c".into(),
+            reason: "Prism needs the lightweight aria2c helper to download torrent and magnet links.".into(),
+        });
+    }
     let aria2_bin = tools::ensure_aria2c().await?;
 
     let target_dir = opts
@@ -321,17 +359,18 @@ async fn download_with_aria2(opts: DownloadOptions) -> Result<DownloadResult> {
     let connections = opts.connections.clamp(1, 16);
 
     let status = tokio::task::spawn_blocking(move || {
-        Command::new(aria2_bin)
-            .args([
-                "--seed-time=0",
-                "--summary-interval=0",
-                &format!("--max-connection-per-server={connections}"),
-                &format!("--split={connections}"),
-                "--dir",
-                &dir_clone.to_string_lossy(),
-                &url,
-            ])
-            .status()
+        let mut cmd = Command::new(aria2_bin);
+        cmd.args([
+            "--seed-time=0",
+            "--summary-interval=0",
+            &format!("--max-connection-per-server={connections}"),
+            &format!("--split={connections}"),
+            "--dir",
+            &dir_clone.to_string_lossy(),
+            &url,
+        ]);
+        tools::hide_console(&mut cmd);
+        cmd.status()
     })
     .await
     .map_err(|e| io::Error::new(io::ErrorKind::Other, e))??;
@@ -353,6 +392,12 @@ async fn download_with_aria2(opts: DownloadOptions) -> Result<DownloadResult> {
 }
 
 async fn download_with_ytdlp(opts: DownloadOptions) -> Result<DownloadResult> {
+    if !opts.allow_helper_install && tools::resolve_tool("yt-dlp", "--version").is_none() {
+        return Err(PrismError::HelperRequired {
+            tool: "yt-dlp".into(),
+            reason: "Prism needs the open-source yt-dlp helper (~18 MB, one-time download) to grab streaming videos like YouTube.".into(),
+        });
+    }
     let ytdlp_bin = tools::ensure_ytdlp().await?;
 
     let output_dir = opts
@@ -370,19 +415,20 @@ async fn download_with_ytdlp(opts: DownloadOptions) -> Result<DownloadResult> {
     let connections = opts.connections.clamp(1, 16);
 
     let output = tokio::task::spawn_blocking(move || {
-        Command::new(ytdlp_bin)
-            .args([
-                "-N",
-                &connections.to_string(),
-                "--merge-output-format",
-                "mp4",
-                "-o",
-                &template_str,
-                "--print",
-                "after_move:filepath",
-                &url,
-            ])
-            .output()
+        let mut cmd = Command::new(ytdlp_bin);
+        cmd.args([
+            "-N",
+            &connections.to_string(),
+            "--merge-output-format",
+            "mp4",
+            "-o",
+            &template_str,
+            "--print",
+            "after_move:filepath",
+            &url,
+        ]);
+        tools::hide_console(&mut cmd);
+        cmd.output()
     })
     .await
     .map_err(|e| io::Error::new(io::ErrorKind::Other, e))??;
@@ -434,28 +480,33 @@ async fn probe_remote(client: &Client, url: &str) -> Result<RemoteMeta> {
         }
     };
 
+    let final_url = resp.url().to_string();
     let headers = resp.headers();
+    let content_range_total = headers
+        .get(reqwest::header::CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|cr| cr.split('/').nth(1))
+        .and_then(|s| s.parse::<u64>().ok());
+
     let supports_ranges = resp.status() == StatusCode::PARTIAL_CONTENT
+        || content_range_total.is_some()
         || headers
             .get(ACCEPT_RANGES)
             .and_then(|v| v.to_str().ok())
             .map(|v| v.eq_ignore_ascii_case("bytes"))
             .unwrap_or(false);
 
-    let total_size = if let Some(content_range) = headers
-        .get(reqwest::header::CONTENT_RANGE)
-        .and_then(|v| v.to_str().ok())
-    {
-        content_range
-            .split('/')
-            .nth(1)
-            .and_then(|s| s.parse::<u64>().ok())
-    } else {
-        headers
-            .get(CONTENT_LENGTH)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.parse::<u64>().ok())
-    };
+    let total_size = content_range_total.or_else(|| {
+        // Only trust Content-Length when we didn't get a 206 Partial Content for a 1-byte probe.
+        if resp.status() == StatusCode::PARTIAL_CONTENT {
+            None
+        } else {
+            headers
+                .get(CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok())
+        }
+    });
 
     let etag = headers
         .get(ETAG)
@@ -473,12 +524,36 @@ async fn probe_remote(client: &Client, url: &str) -> Result<RemoteMeta> {
         .map(str::to_string);
 
     Ok(RemoteMeta {
+        final_url,
         total_size,
         supports_ranges,
         etag,
         suggested_filename,
         content_type,
     })
+}
+
+fn looks_like_binary_target(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        ext.as_str(),
+        "zip" | "7z" | "rar" | "tar" | "gz" | "tgz" | "xz" | "bz2" | "zst"
+            | "exe" | "msi" | "dmg" | "pkg" | "deb" | "rpm" | "appimage" | "apk"
+            | "mp4" | "mkv" | "mov" | "avi" | "webm" | "mp3" | "flac" | "wav" | "m4a"
+            | "iso" | "img" | "bin" | "vhd" | "vhdx" | "pdf"
+    )
+}
+
+fn is_html_content_type(ct: Option<&str>) -> bool {
+    ct.map(|v| {
+        let lower = v.to_ascii_lowercase();
+        lower.contains("text/html") || lower.contains("application/xhtml+xml")
+    })
+    .unwrap_or(false)
 }
 
 fn parse_content_disposition_filename(header: &str) -> Option<String> {

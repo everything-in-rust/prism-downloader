@@ -11,6 +11,19 @@ use tracing::info;
 use crate::error::{PrismError, Result};
 use crate::extract::extract_archive;
 
+/// Helper to prevent Windows from flashing a visible CMD console window when a GUI app runs a CLI binary.
+#[cfg(windows)]
+pub fn hide_console(cmd: &mut Command) -> &mut Command {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW)
+}
+
+#[cfg(not(windows))]
+pub fn hide_console(cmd: &mut Command) -> &mut Command {
+    cmd
+}
+
 /// Directory where Prism stores auto-fetched standalone helper binaries (zero manual user install).
 pub fn managed_bin_dir() -> PathBuf {
     #[cfg(windows)]
@@ -72,11 +85,10 @@ pub fn resolve_tool(base: &str, version_flag: &str) -> Option<PathBuf> {
         }
     }
 
-    let ok = Command::new(base)
-        .arg(version_flag)
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
+    let mut cmd = Command::new(base);
+    cmd.arg(version_flag);
+    hide_console(&mut cmd);
+    let ok = cmd.output().map(|o| o.status.success()).unwrap_or(false);
     if ok {
         Some(PathBuf::from(base))
     } else {

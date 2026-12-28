@@ -33,6 +33,9 @@ pub enum PrismError {
 
     #[error("Conversion failed: {0}")]
     Conversion(String),
+
+    #[error("Helper tool '{tool}' is required: {reason}")]
+    HelperRequired { tool: String, reason: String },
 }
 
 pub type Result<T> = std::result::Result<T, PrismError>;
