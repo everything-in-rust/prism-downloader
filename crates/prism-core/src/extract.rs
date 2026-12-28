@@ -1,17 +1,87 @@
 use std::fs::{self, File};
-use std::io::{self, BufWriter};
+use std::io::{self, BufReader, BufWriter};
 use std::path::Path;
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use flate2::read::GzDecoder;
 use rayon::prelude::*;
+use tar::Archive;
 use zip::ZipArchive;
 
-use crate::error::Result;
+use crate::error::{PrismError, Result};
 
 #[derive(Debug, Clone)]
 pub struct ExtractReport {
     pub files_extracted: u64,
     pub bytes_extracted: u64,
+}
+
+/// Returns `true` when `path` has a supported archive/compressed extension.
+pub fn is_supported_archive(path: &Path) -> bool {
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    [
+        ".zip",
+        ".tar",
+        ".tar.gz",
+        ".tgz",
+        ".tar.zst",
+        ".tzst",
+        ".gz",
+        ".zst",
+        ".tar.bz2",
+        ".tbz2",
+        ".tar.xz",
+        ".txz",
+        ".7z",
+        ".rar",
+    ]
+    .iter()
+    .any(|ext| name.ends_with(ext))
+}
+
+/// Automatically selects the fastest extractor based on archive format:
+/// - `.zip`: parallel multi-threaded `rayon` extractor (built-in)
+/// - `.tar`, `.tar.gz`/`.tgz`, `.tar.zst`/`.tzst`, `.gz`, `.zst`: pure-Rust streaming extractor (built-in)
+/// - `.7z`, `.rar`, `.tar.bz2`, `.tar.xz`: auto-detected `7z` / `tar` fallback
+pub fn extract_archive(archive_path: &Path, dest_dir: &Path) -> Result<ExtractReport> {
+    let name = archive_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    if name.ends_with(".zip") {
+        extract_zip_parallel(archive_path, dest_dir)
+    } else if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
+        extract_tar_gz(archive_path, dest_dir)
+    } else if name.ends_with(".tar.zst") || name.ends_with(".tzst") {
+        extract_tar_zst(archive_path, dest_dir)
+    } else if name.ends_with(".tar") {
+        extract_tar_plain(archive_path, dest_dir)
+    } else if name.ends_with(".gz") {
+        extract_single_gz(archive_path, dest_dir)
+    } else if name.ends_with(".zst") {
+        extract_single_zst(archive_path, dest_dir)
+    } else if name.ends_with(".7z")
+        || name.ends_with(".rar")
+        || name.ends_with(".tar.bz2")
+        || name.ends_with(".tbz2")
+        || name.ends_with(".tar.xz")
+        || name.ends_with(".txz")
+    {
+        extract_with_system_tool(archive_path, dest_dir)
+    } else {
+        Err(PrismError::Unsupported(format!(
+            "Unsupported archive format for '{}'",
+            archive_path.display()
+        )))
+    }
 }
 
 /// Extract a `.zip` archive in parallel using `rayon`.
@@ -39,7 +109,7 @@ pub fn extract_zip_parallel(archive_path: &Path, dest_dir: &Path) -> Result<Extr
                 let archive = match archive_res {
                     Ok(a) => a,
                     Err(e) => {
-                        return Err(crate::error::PrismError::Io(io::Error::new(
+                        return Err(PrismError::Io(io::Error::new(
                             io::ErrorKind::Other,
                             e.to_string(),
                         )))
@@ -74,4 +144,127 @@ pub fn extract_zip_parallel(archive_path: &Path, dest_dir: &Path) -> Result<Extr
         files_extracted: files_extracted.load(Ordering::Relaxed),
         bytes_extracted: bytes_extracted.load(Ordering::Relaxed),
     })
+}
+
+fn unpack_tar_reader<R: io::Read>(mut archive: Archive<R>, dest_dir: &Path) -> Result<ExtractReport> {
+    fs::create_dir_all(dest_dir)?;
+    let mut files = 0u64;
+    let mut bytes = 0u64;
+
+    for entry_res in archive.entries()? {
+        let mut entry = entry_res?;
+        let size = entry.size();
+        // `unpack_in` prevents path-traversal escapes outside `dest_dir`.
+        if entry.unpack_in(dest_dir)? {
+            files += 1;
+            bytes += size;
+        }
+    }
+
+    Ok(ExtractReport {
+        files_extracted: files,
+        bytes_extracted: bytes,
+    })
+}
+
+fn extract_tar_plain(archive_path: &Path, dest_dir: &Path) -> Result<ExtractReport> {
+    let file = BufReader::with_capacity(512 * 1024, File::open(archive_path)?);
+    unpack_tar_reader(Archive::new(file), dest_dir)
+}
+
+fn extract_tar_gz(archive_path: &Path, dest_dir: &Path) -> Result<ExtractReport> {
+    let file = BufReader::with_capacity(512 * 1024, File::open(archive_path)?);
+    let decoder = GzDecoder::new(file);
+    unpack_tar_reader(Archive::new(decoder), dest_dir)
+}
+
+fn extract_tar_zst(archive_path: &Path, dest_dir: &Path) -> Result<ExtractReport> {
+    let file = BufReader::with_capacity(512 * 1024, File::open(archive_path)?);
+    let decoder = zstd::stream::read::Decoder::new(file)?;
+    unpack_tar_reader(Archive::new(decoder), dest_dir)
+}
+
+fn extract_single_gz(archive_path: &Path, dest_dir: &Path) -> Result<ExtractReport> {
+    fs::create_dir_all(dest_dir)?;
+    let out_name = archive_path
+        .file_stem()
+        .unwrap_or_default()
+        .to_os_string();
+    let out_path = dest_dir.join(out_name);
+    let mut decoder = GzDecoder::new(BufReader::with_capacity(512 * 1024, File::open(archive_path)?));
+    let mut writer = BufWriter::with_capacity(512 * 1024, File::create(&out_path)?);
+    let copied = io::copy(&mut decoder, &mut writer)?;
+    Ok(ExtractReport {
+        files_extracted: 1,
+        bytes_extracted: copied,
+    })
+}
+
+fn extract_single_zst(archive_path: &Path, dest_dir: &Path) -> Result<ExtractReport> {
+    fs::create_dir_all(dest_dir)?;
+    let out_name = archive_path
+        .file_stem()
+        .unwrap_or_default()
+        .to_os_string();
+    let out_path = dest_dir.join(out_name);
+    let mut decoder = zstd::stream::read::Decoder::new(BufReader::with_capacity(512 * 1024, File::open(archive_path)?))?;
+    let mut writer = BufWriter::with_capacity(512 * 1024, File::create(&out_path)?);
+    let copied = io::copy(&mut decoder, &mut writer)?;
+    Ok(ExtractReport {
+        files_extracted: 1,
+        bytes_extracted: copied,
+    })
+}
+
+fn extract_with_system_tool(archive_path: &Path, dest_dir: &Path) -> Result<ExtractReport> {
+    fs::create_dir_all(dest_dir)?;
+
+    // Prefer `7z` for .7z/.rar, or system `tar` for .tar.bz2/.tar.xz
+    let name = archive_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    if name.ends_with(".tar.bz2") || name.ends_with(".tbz2") || name.ends_with(".tar.xz") || name.ends_with(".txz") {
+        let status = Command::new("tar")
+            .args([
+                "-xf",
+                &archive_path.to_string_lossy(),
+                "-C",
+                &dest_dir.to_string_lossy(),
+            ])
+            .status();
+        if let Ok(s) = status {
+            if s.success() {
+                return Ok(ExtractReport {
+                    files_extracted: 1,
+                    bytes_extracted: 0,
+                });
+            }
+        }
+    }
+
+    for tool in ["7z", "7za"] {
+        let status = Command::new(tool)
+            .args([
+                "x",
+                "-y",
+                &format!("-o{}", dest_dir.to_string_lossy()),
+                &archive_path.to_string_lossy(),
+            ])
+            .status();
+        if let Ok(s) = status {
+            if s.success() {
+                return Ok(ExtractReport {
+                    files_extracted: 1,
+                    bytes_extracted: 0,
+                });
+            }
+        }
+    }
+
+    Err(PrismError::Unsupported(
+        "Extracting .7z/.rar/.tar.xz/.tar.bz2 requires `7z` (7-Zip) or `tar` on PATH.".into(),
+    ))
 }

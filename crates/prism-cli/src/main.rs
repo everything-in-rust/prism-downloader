@@ -5,10 +5,14 @@ use std::time::Instant;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use indicatif::{ProgressBar, ProgressStyle};
-use prism_core::{download_file, extract_zip_parallel, DownloadOptions};
+use prism_core::{convert_file, download_file, extract_archive, DownloadOptions};
 
 #[derive(Parser)]
-#[command(name = "prism", version, about = "Fast Rust download manager & extractor")]
+#[command(
+    name = "prism",
+    version,
+    about = "Fast Rust download manager, multi-format extractor & media converter"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -16,9 +20,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Download a file using parallel HTTP Range segments (with resume support)
+    /// Download any URL (HTTP/HTTPS with dynamic work stealing, .m3u8/video via yt-dlp, magnet/.torrent via aria2c)
     Download {
-        /// URL to download
+        /// URL, magnet link, or streaming media link to download
         url: String,
 
         /// Destination file path (defaults to filename from header/URL)
@@ -33,21 +37,39 @@ enum Commands {
         #[arg(long)]
         sha256: Option<String>,
 
-        /// Automatically extract the downloaded file if it is a .zip archive
+        /// Automatically extract the downloaded file if it is a supported archive
         #[arg(long)]
         extract: bool,
 
         /// Target folder for --extract (defaults to archive stem)
         #[arg(long)]
         extract_dir: Option<PathBuf>,
+
+        /// Convert the downloaded file to another format (e.g. mp3, mp4, wav, webp, png)
+        #[arg(long = "convert-to")]
+        convert_to: Option<String>,
     },
 
-    /// Extract a .zip archive using parallel worker threads
+    /// Extract an archive (.zip parallel, .tar, .tar.gz, .tar.zst, .gz, .zst, .7z, .rar, .tar.xz, .tar.bz2)
     Extract {
-        /// Path to the .zip archive
+        /// Path to the archive
         archive: PathBuf,
 
         /// Destination directory
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+
+    /// Convert media or image files (images built-in pure Rust; audio/video via ffmpeg)
+    Convert {
+        /// Source file path (e.g. video.mp4, photo.png)
+        input: PathBuf,
+
+        /// Target format extension (e.g. mp3, mp4, wav, flac, webp, jpg, png)
+        #[arg(short, long)]
+        to: String,
+
+        /// Optional output file path
         #[arg(short, long)]
         output: Option<PathBuf>,
     },
@@ -70,6 +92,7 @@ async fn main() -> Result<()> {
             sha256,
             extract,
             extract_dir,
+            convert_to,
         } => {
             let pb = Arc::new(ProgressBar::new_spinner());
             let started = Instant::now();
@@ -118,12 +141,13 @@ async fn main() -> Result<()> {
             };
 
             println!(
-                "Saved {} ({} bytes) in {:.2}s ({:.2} MB/s, {} segment(s))",
+                "Saved {} ({} bytes) in {:.2}s ({:.2} MB/s, {} segment(s), {} stolen)",
                 res.output_path.display(),
                 res.bytes_written,
                 elapsed,
                 speed_mb,
-                res.used_segments
+                res.used_segments,
+                res.stolen_segments
             );
 
             if let Some(hash) = res.sha256 {
@@ -141,6 +165,17 @@ async fn main() -> Result<()> {
                 });
                 run_extract(&res.output_path, &dest)?;
             }
+
+            if let Some(target_ext) = convert_to {
+                let started = Instant::now();
+                let out = convert_file(&res.output_path, &target_ext, None)?;
+                println!(
+                    "Converted {} -> {} in {:.2}s",
+                    res.output_path.display(),
+                    out.display(),
+                    started.elapsed().as_secs_f64()
+                );
+            }
         }
         Commands::Extract { archive, output } => {
             let dest = output.unwrap_or_else(|| {
@@ -149,6 +184,16 @@ async fn main() -> Result<()> {
             });
             run_extract(&archive, &dest)?;
         }
+        Commands::Convert { input, to, output } => {
+            let started = Instant::now();
+            let out = convert_file(&input, &to, output.as_deref())?;
+            println!(
+                "Converted {} -> {} in {:.2}s",
+                input.display(),
+                out.display(),
+                started.elapsed().as_secs_f64()
+            );
+        }
     }
 
     Ok(())
@@ -156,7 +201,7 @@ async fn main() -> Result<()> {
 
 fn run_extract(archive: &std::path::Path, dest: &std::path::Path) -> Result<()> {
     let started = Instant::now();
-    let report = extract_zip_parallel(archive, dest)?;
+    let report = extract_archive(archive, dest)?;
     println!(
         "Extracted {} file(s) ({} bytes) to {} in {:.2}s",
         report.files_extracted,

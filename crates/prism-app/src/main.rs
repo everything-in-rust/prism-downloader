@@ -121,7 +121,13 @@ impl PrismApp {
 
         let manager = DownloadManager::new(handle.clone(), config.clone());
         let bridge_online = Arc::new(AtomicBool::new(false));
-        bridge::spawn_bridge(manager.clone(), &handle, bridge_online.clone());
+        bridge::spawn_bridge(
+            manager.clone(),
+            &handle,
+            bridge_online.clone(),
+            show_requested.clone(),
+            cc.egui_ctx.clone(),
+        );
 
         Self {
             _runtime: runtime,
@@ -720,6 +726,36 @@ impl PrismApp {
             .color(if online { STATUS_OK } else { STATUS_ERR }),
         );
 
+        ui.add_space(16.0);
+        ui.separator();
+        ui.add_space(12.0);
+        ui.label(
+            RichText::new("Media converters & stream engines")
+                .size(13.0)
+                .strong()
+                .color(TEXT_PRIMARY),
+        );
+        ui.add_space(4.0);
+        let tools = prism_core::available_tools();
+        ui.label(
+            RichText::new(format!(
+                "Images (built-in) · ffmpeg: {} · yt-dlp: {} · aria2c: {}",
+                if tools.ffmpeg { "ready" } else { "not installed" },
+                if tools.ytdlp { "ready" } else { "not installed" },
+                if tools.aria2c { "ready" } else { "not installed" },
+            ))
+            .size(12.0)
+            .color(TEXT_SECONDARY),
+        );
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new(
+                "Direct downloads, dynamic work stealing, ZIP/TAR/GZ/ZST extraction, and image conversion work built-in. Install optional ffmpeg, yt-dlp, or aria2c for video/audio conversion, streaming sites, or torrents.",
+            )
+            .size(11.5)
+            .color(TEXT_MUTED),
+        );
+
         ui.add_space(22.0);
         ui.horizontal(|ui| {
             let save_btn = egui::Button::new(
@@ -752,7 +788,7 @@ impl PrismApp {
                 Vec2::new(input_w, 36.0),
                 egui::TextEdit::singleline(&mut self.url_input)
                     .margin(egui::Margin::symmetric(12.0, 8.0))
-                    .hint_text("Paste a download URL and press Enter"),
+                    .hint_text("Paste any URL (direct file, .mp4, .mp3, .html, stream, or magnet: link)"),
             );
             let enter_pressed =
                 input_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -782,7 +818,10 @@ impl PrismApp {
             .filter(|e| {
                 matches!(
                     e.status,
-                    DownloadStatus::Queued | DownloadStatus::Downloading | DownloadStatus::Extracting
+                    DownloadStatus::Queued
+                        | DownloadStatus::Downloading
+                        | DownloadStatus::Extracting
+                        | DownloadStatus::Converting
                 )
             })
             .count();
@@ -833,7 +872,10 @@ impl PrismApp {
                 FilterTab::All => true,
                 FilterTab::Active => matches!(
                     e.status,
-                    DownloadStatus::Queued | DownloadStatus::Downloading | DownloadStatus::Extracting
+                    DownloadStatus::Queued
+                        | DownloadStatus::Downloading
+                        | DownloadStatus::Extracting
+                        | DownloadStatus::Converting
                 ),
                 FilterTab::Completed => e.status == DownloadStatus::Completed,
                 FilterTab::Failed => e.status == DownloadStatus::Failed,
@@ -930,6 +972,7 @@ fn render_download_row(ui: &mut egui::Ui, manager: &DownloadManager, item: &Down
         DownloadStatus::Queued => ("Queued", TEXT_SECONDARY),
         DownloadStatus::Downloading => ("Downloading", ACCENT),
         DownloadStatus::Extracting => ("Extracting", STATUS_EXTRACT),
+        DownloadStatus::Converting => ("Converting", STATUS_EXTRACT),
         DownloadStatus::Completed => ("Completed", STATUS_OK),
         DownloadStatus::Failed => ("Failed", STATUS_ERR),
     };
@@ -952,11 +995,17 @@ fn render_download_row(ui: &mut egui::Ui, manager: &DownloadManager, item: &Down
             ui.add_space(6.0);
             if matches!(
                 item.status,
-                DownloadStatus::Queued | DownloadStatus::Downloading | DownloadStatus::Extracting
+                DownloadStatus::Queued
+                    | DownloadStatus::Downloading
+                    | DownloadStatus::Extracting
+                    | DownloadStatus::Converting
             ) {
                 let bar = egui::ProgressBar::new(fraction)
                     .desired_height(6.0)
-                    .fill(if item.status == DownloadStatus::Extracting {
+                    .fill(if matches!(
+                        item.status,
+                        DownloadStatus::Extracting | DownloadStatus::Converting
+                    ) {
                         STATUS_EXTRACT
                     } else {
                         ACCENT
@@ -976,14 +1025,27 @@ fn render_download_row(ui: &mut egui::Ui, manager: &DownloadManager, item: &Down
                 } else {
                     String::new()
                 };
+                let eta_label = match (item.status, item.eta_seconds) {
+                    (DownloadStatus::Downloading, Some(secs)) if secs > 0 => {
+                        format!(" · ETA {}", format_eta(secs))
+                    }
+                    _ => String::new(),
+                };
+                let steal_label = if item.stolen_segments > 0 {
+                    format!(" (+{} stolen)", item.stolen_segments)
+                } else {
+                    String::new()
+                };
 
                 ui.label(
                     RichText::new(format!(
-                        "{} of {}{} · {} streams",
+                        "{} of {}{}{} · {} streams{}",
                         format_bytes(item.downloaded_bytes),
                         total_label,
                         speed_label,
-                        item.used_segments
+                        eta_label,
+                        item.used_segments,
+                        steal_label,
                     ))
                     .size(12.0)
                     .color(TEXT_MUTED),
@@ -1002,24 +1064,44 @@ fn render_download_row(ui: &mut egui::Ui, manager: &DownloadManager, item: &Down
                         if row_action_button(ui, "Open folder", TEXT_SECONDARY) {
                             manager.open_folder(&item.output_path);
                         }
-                        let is_zip = item
-                            .output_path
-                            .extension()
-                            .and_then(|s| s.to_str())
-                            .map(|s| s.eq_ignore_ascii_case("zip"))
-                            .unwrap_or(false);
-                        if is_zip && row_action_button(ui, "Extract ZIP", ACCENT) {
+                        if prism_core::is_supported_archive(&item.output_path)
+                            && row_action_button(ui, "Extract", ACCENT)
+                        {
                             manager.extract_now(item.id);
                         }
+                        let targets = prism_core::suggested_targets_for(&item.output_path);
+                        ui.menu_button(RichText::new("Convert").size(12.0).color(ACCENT), |ui| {
+                            for target in targets {
+                                if ui.button(format!("To .{target}")).clicked() {
+                                    manager.convert_now(item.id, (*target).to_string());
+                                    ui.close_menu();
+                                }
+                            }
+                        });
+                        ui.add_space(6.0);
                     }
                 });
             });
 
+            if let Some(note) = &item.note {
+                ui.add_space(4.0);
+                ui.label(RichText::new(note).size(12.0).color(STATUS_OK));
+            }
             if let Some(err) = &item.error {
                 ui.add_space(4.0);
                 ui.label(RichText::new(err).size(12.0).color(STATUS_ERR));
             }
         });
+}
+
+fn format_eta(seconds: u64) -> String {
+    if seconds >= 3600 {
+        format!("{}h {}m", seconds / 3600, (seconds % 3600) / 60)
+    } else if seconds >= 60 {
+        format!("{}m {}s", seconds / 60, seconds % 60)
+    } else {
+        format!("{seconds}s")
+    }
 }
 
 fn row_action_button(ui: &mut egui::Ui, label: &str, color: Color32) -> bool {

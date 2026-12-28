@@ -66,7 +66,7 @@ Each Manifest V3 permission is used solely for its stated feature:
 | Permission | Purpose |
 | --- | --- |
 | `downloads` | Detect browser downloads that match your configured size/file-type rules and hand them off to `prism-app` (or leave them in the browser if Prism is offline or paused). |
-| `contextMenus` | Provide the right-click **"Download with Prism"** menu item on links. |
+| `contextMenus` | Provide the right-click **"Download with Prism"** menu item on links, videos, audio, images, and pages. |
 | `storage` | Save your one-time autopilot rules locally via `chrome.storage.sync`. |
 | `notifications` | Show a local confirmation notification when you manually send a link via the context menu. |
 | `http://127.0.0.1:41920/*` | Communicate exclusively with the local `prism-app` desktop bridge on your computer. |

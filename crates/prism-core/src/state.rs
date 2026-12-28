@@ -15,7 +15,14 @@ pub struct SegmentState {
 
 impl SegmentState {
     pub fn total_bytes(&self) -> u64 {
-        self.end.saturating_sub(self.start) + 1
+        if self.end < self.start {
+            return 0;
+        }
+        self.end - self.start + 1
+    }
+
+    pub fn remaining_bytes(&self) -> u64 {
+        self.total_bytes().saturating_sub(self.downloaded)
     }
 
     pub fn is_complete(&self) -> bool {
@@ -79,6 +86,53 @@ impl DownloadState {
         self.segments.iter().map(|s| s.downloaded).sum()
     }
 
+    /// Dynamic work stealing: finds the incomplete segment with the largest remaining range.
+    /// If that remaining range is at least `min_split_bytes * 2`, splits its undownloaded tail
+    /// in half, shrinks the donor segment's `end`, and pushes a brand-new segment for the caller.
+    pub fn try_steal_segment(&mut self, min_split_bytes: u64) -> Option<SegmentState> {
+        let min_donor_remaining = min_split_bytes.saturating_mul(2);
+
+        let (donor_idx, donor_remaining) = self
+            .segments
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, seg)| {
+                let rem = seg.remaining_bytes();
+                if rem >= min_donor_remaining {
+                    Some((idx, rem))
+                } else {
+                    None
+                }
+            })
+            .max_by_key(|&(_, rem)| rem)?;
+
+        let new_id = self.segments.len();
+        let steal_len = donor_remaining / 2;
+        if steal_len < min_split_bytes {
+            return None;
+        }
+
+        let donor = &mut self.segments[donor_idx];
+        let new_start = donor.end - steal_len + 1;
+        let new_end = donor.end;
+
+        // Guard against any overlap with already-downloaded bytes.
+        if new_start <= donor.next_offset() {
+            return None;
+        }
+
+        donor.end = new_start - 1;
+
+        let stolen = SegmentState {
+            id: new_id,
+            start: new_start,
+            end: new_end,
+            downloaded: 0,
+        };
+        self.segments.push(stolen.clone());
+        Some(stolen)
+    }
+
     pub fn sidecar_path(output_path: &Path) -> PathBuf {
         let mut name = output_path.file_name().unwrap_or_default().to_os_string();
         name.push(".prism.json");
@@ -106,5 +160,35 @@ impl DownloadState {
         fs::write(&tmp, data)?;
         fs::rename(&tmp, path)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn work_stealing_splits_largest_remaining_segment_without_overlap() {
+        let mut state = DownloadState::new(
+            "https://example.com/file.bin".into(),
+            PathBuf::from("file.bin"),
+            10 * 1024 * 1024,
+            2,
+            None,
+        );
+        // Simulate worker 0 finishing early while worker 1 still has all 5 MiB left.
+        state.segments[0].downloaded = state.segments[0].total_bytes();
+
+        let stolen = state
+            .try_steal_segment(512 * 1024)
+            .expect("expected steal to succeed");
+
+        assert_eq!(stolen.id, 2);
+        assert_eq!(state.segments[1].end + 1, stolen.start);
+        assert_eq!(stolen.end, 10 * 1024 * 1024 - 1);
+        assert_eq!(
+            state.segments.iter().map(|s| s.total_bytes()).sum::<u64>(),
+            10 * 1024 * 1024
+        );
     }
 }

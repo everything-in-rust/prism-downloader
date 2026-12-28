@@ -1,12 +1,13 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use reqwest::header::{ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, ETAG, RANGE};
+use reqwest::header::{ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE, ETAG, RANGE};
 use reqwest::{Client, StatusCode};
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
@@ -14,7 +15,7 @@ use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
 use crate::error::{PrismError, Result};
-use crate::state::DownloadState;
+use crate::state::{DownloadState, SegmentState};
 
 /// Callback used by CLI or GUI frontends to display progress.
 pub type ProgressCallback = Arc<dyn Fn(u64, Option<u64>) + Send + Sync>;
@@ -50,7 +51,7 @@ impl DownloadOptions {
             url: url.into(),
             output_path: None,
             connections: 8,
-            min_segment_size: 1024 * 1024, // 1 MiB minimum per segment
+            min_segment_size: 512 * 1024, // 512 KiB minimum per segment / work-steal split
             max_retries: 4,
             expected_sha256: None,
             progress: None,
@@ -63,6 +64,7 @@ pub struct DownloadResult {
     pub output_path: PathBuf,
     pub bytes_written: u64,
     pub used_segments: usize,
+    pub stolen_segments: usize,
     pub sha256: Option<String>,
 }
 
@@ -72,8 +74,13 @@ struct RemoteMeta {
     supports_ranges: bool,
     etag: Option<String>,
     suggested_filename: Option<String>,
+    content_type: Option<String>,
 }
 
+/// Smart entrypoint that handles **any** URL or format:
+/// - `magnet:` links and `.torrent` files (delegated to `aria2c` if installed)
+/// - Streaming manifests (`.m3u8` / `.mpd`) and video pages (YouTube, Vimeo, etc.) via `yt-dlp` if installed
+/// - All direct HTTP/HTTPS downloads (`.mp4`, `.mp3`, `.html`, `.pdf`, `.zip`, `.iso`, anything!) with dynamic work stealing
 pub async fn download_file(opts: DownloadOptions) -> Result<DownloadResult> {
     if opts.connections == 0 {
         return Err(PrismError::InvalidConfig(
@@ -81,13 +88,21 @@ pub async fn download_file(opts: DownloadOptions) -> Result<DownloadResult> {
         ));
     }
 
+    let trimmed = opts.url.trim();
+    if is_torrent_source(trimmed) {
+        return download_with_aria2(opts).await;
+    }
+    if is_streaming_source(trimmed) {
+        return download_with_ytdlp(opts).await;
+    }
+
     let client = Client::builder()
         .user_agent(concat!("PrismDownloader/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(20))
         .build()?;
 
-    let meta = probe_remote(&client, &opts.url).await?;
-    let output_path = resolve_output_path(&opts.url, opts.output_path.as_deref(), &meta);
+    let meta = probe_remote(&client, trimmed).await?;
+    let output_path = resolve_output_path(trimmed, opts.output_path.as_deref(), &meta);
 
     if let Some(parent) = output_path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -95,7 +110,7 @@ pub async fn download_file(opts: DownloadOptions) -> Result<DownloadResult> {
         }
     }
 
-    let (bytes_written, used_segments) = match meta.total_size {
+    let (bytes_written, used_segments, stolen_segments) = match meta.total_size {
         Some(total_size)
             if meta.supports_ranges
                 && opts.connections > 1
@@ -104,12 +119,12 @@ pub async fn download_file(opts: DownloadOptions) -> Result<DownloadResult> {
             let max_segments = (total_size / opts.min_segment_size).max(1) as usize;
             let connections = opts.connections.min(max_segments);
             info!(
-                url = %opts.url,
+                url = %trimmed,
                 total_size,
                 connections,
-                "Starting segmented download"
+                "Starting segmented download with dynamic work stealing"
             );
-            download_segmented(
+            let stolen = download_segmented(
                 &client,
                 &opts,
                 &output_path,
@@ -118,16 +133,16 @@ pub async fn download_file(opts: DownloadOptions) -> Result<DownloadResult> {
                 meta.etag,
             )
             .await?;
-            (total_size, connections)
+            (total_size, connections, stolen)
         }
         total_size => {
             info!(
-                url = %opts.url,
+                url = %trimmed,
                 ?total_size,
-                "Server does not support segmented ranges; using single-stream download"
+                "Using single-stream download (any format supported)"
             );
             let written = download_single(&client, &opts, &output_path, total_size).await?;
-            (written, 1)
+            (written, 1, 0)
         }
     };
 
@@ -153,7 +168,156 @@ pub async fn download_file(opts: DownloadOptions) -> Result<DownloadResult> {
         output_path,
         bytes_written,
         used_segments,
+        stolen_segments,
         sha256,
+    })
+}
+
+pub fn is_torrent_source(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.starts_with("magnet:?")
+        || lower.split('?').next().unwrap_or("").ends_with(".torrent")
+}
+
+pub fn is_streaming_source(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    let path_only = lower.split('?').next().unwrap_or("");
+    path_only.ends_with(".m3u8")
+        || path_only.ends_with(".mpd")
+        || lower.contains("youtube.com/watch")
+        || lower.contains("youtu.be/")
+        || lower.contains("youtube.com/shorts/")
+        || lower.contains("vimeo.com/")
+        || lower.contains("twitch.tv/videos/")
+        || lower.contains("tiktok.com/")
+}
+
+fn tool_exists(bin: &str) -> bool {
+    Command::new(bin)
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+async fn download_with_aria2(opts: DownloadOptions) -> Result<DownloadResult> {
+    if !tool_exists("aria2c") {
+        return Err(PrismError::Unsupported(
+            "Torrent/magnet downloads require `aria2c` installed on PATH (e.g. `winget install aria2.aria2`, `brew install aria2`, or `sudo apt install aria2`).".into(),
+        ));
+    }
+
+    let target_dir = opts
+        .output_path
+        .as_deref()
+        .and_then(|p| p.parent())
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    fs::create_dir_all(&target_dir)?;
+
+    let url = opts.url.clone();
+    let dir_clone = target_dir.clone();
+    let connections = opts.connections.clamp(1, 16);
+
+    let status = tokio::task::spawn_blocking(move || {
+        Command::new("aria2c")
+            .args([
+                "--seed-time=0",
+                "--summary-interval=0",
+                &format!("--max-connection-per-server={connections}"),
+                &format!("--split={connections}"),
+                "--dir",
+                &dir_clone.to_string_lossy(),
+                &url,
+            ])
+            .status()
+    })
+    .await
+    .map_err(|e| io::Error::new(io::ErrorKind::Other, e))??;
+
+    if !status.success() {
+        return Err(PrismError::Io(io::Error::new(
+            io::ErrorKind::Other,
+            format!("aria2c exited with status {status}"),
+        )));
+    }
+
+    Ok(DownloadResult {
+        output_path: target_dir,
+        bytes_written: 0,
+        used_segments: connections,
+        stolen_segments: 0,
+        sha256: None,
+    })
+}
+
+async fn download_with_ytdlp(opts: DownloadOptions) -> Result<DownloadResult> {
+    if !tool_exists("yt-dlp") {
+        return Err(PrismError::Unsupported(
+            "Streaming media downloads (.m3u8, YouTube, etc.) require `yt-dlp` installed on PATH (e.g. `winget install yt-dlp.yt-dlp`, `brew install yt-dlp`, or `pip install yt-dlp`).".into(),
+        ));
+    }
+
+    let output_dir = opts
+        .output_path
+        .as_deref()
+        .and_then(|p| p.parent())
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    fs::create_dir_all(&output_dir)?;
+
+    let template = output_dir.join("%(title)s.%(ext)s");
+    let url = opts.url.clone();
+    let template_str = template.to_string_lossy().to_string();
+    let connections = opts.connections.clamp(1, 16);
+
+    let output = tokio::task::spawn_blocking(move || {
+        Command::new("yt-dlp")
+            .args([
+                "-N",
+                &connections.to_string(),
+                "--merge-output-format",
+                "mp4",
+                "-o",
+                &template_str,
+                "--print",
+                "after_move:filepath",
+                &url,
+            ])
+            .output()
+    })
+    .await
+    .map_err(|e| io::Error::new(io::ErrorKind::Other, e))??;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(PrismError::Io(io::Error::new(
+            io::ErrorKind::Other,
+            format!("yt-dlp failed: {}", stderr.trim()),
+        )));
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let final_path = stdout
+        .lines()
+        .last()
+        .map(|s| PathBuf::from(s.trim()))
+        .filter(|p| p.exists())
+        .unwrap_or(output_dir);
+    let bytes_written = fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
+
+    if let Some(cb) = &opts.progress {
+        cb(bytes_written, Some(bytes_written));
+    }
+
+    Ok(DownloadResult {
+        output_path: final_path,
+        bytes_written,
+        used_segments: connections,
+        stolen_segments: 0,
+        sha256: None,
     })
 }
 
@@ -207,11 +371,17 @@ async fn probe_remote(client: &Client, url: &str) -> Result<RemoteMeta> {
         .and_then(|v| v.to_str().ok())
         .and_then(parse_content_disposition_filename);
 
+    let content_type = headers
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+
     Ok(RemoteMeta {
         total_size,
         supports_ranges,
         etag,
         suggested_filename,
+        content_type,
     })
 }
 
@@ -240,11 +410,39 @@ fn resolve_output_path(url: &str, requested: Option<&Path>, meta: &RemoteMeta) -
     }
 
     let without_query = url.split('?').next().unwrap_or(url);
-    let candidate = without_query.rsplit('/').next().unwrap_or("download.bin");
-    if candidate.is_empty() {
-        PathBuf::from("download.bin")
+    let candidate = without_query.rsplit('/').next().unwrap_or("");
+    if !candidate.is_empty() && candidate.contains('.') {
+        return PathBuf::from(candidate);
+    }
+
+    // Guess extension from Content-Type when downloading pages/streams with no extension.
+    let ct = meta.content_type.as_deref().unwrap_or("").to_ascii_lowercase();
+    let ext = if ct.contains("text/html") {
+        "html"
+    } else if ct.contains("application/json") {
+        "json"
+    } else if ct.contains("application/pdf") {
+        "pdf"
+    } else if ct.contains("video/mp4") {
+        "mp4"
+    } else if ct.contains("audio/mpeg") {
+        "mp3"
+    } else if ct.contains("application/zip") {
+        "zip"
+    } else if ct.contains("image/png") {
+        "png"
+    } else if ct.contains("image/jpeg") {
+        "jpg"
+    } else if ct.contains("image/webp") {
+        "webp"
     } else {
-        PathBuf::from(candidate)
+        "bin"
+    };
+
+    if candidate.is_empty() {
+        PathBuf::from(format!("download.{ext}"))
+    } else {
+        PathBuf::from(format!("{candidate}.{ext}"))
     }
 }
 
@@ -255,7 +453,7 @@ async fn download_segmented(
     total_size: u64,
     connections: usize,
     etag: Option<String>,
-) -> Result<()> {
+) -> Result<usize> {
     let part_path = DownloadState::part_path(output_path);
     let sidecar_path = DownloadState::sidecar_path(output_path);
 
@@ -295,6 +493,7 @@ async fn download_segmented(
     };
 
     let downloaded_counter = Arc::new(AtomicU64::new(state.total_downloaded()));
+    let stolen_counter = Arc::new(AtomicU64::new(0));
     let shared_state = Arc::new(Mutex::new(state.clone()));
 
     if let Some(cb) = &opts.progress {
@@ -302,37 +501,71 @@ async fn download_segmented(
     }
 
     let mut set = JoinSet::new();
+    let min_steal_bytes = opts.min_segment_size.max(256 * 1024);
 
-    for seg in state.segments {
-        if seg.is_complete() {
-            continue;
-        }
+    // Spawn one worker per incomplete initial segment; when a worker finishes early,
+    // it dynamically steals half of the largest remaining segment from a slower peer.
+    let initial_segments: Vec<SegmentState> = state
+        .segments
+        .into_iter()
+        .filter(|s| !s.is_complete())
+        .collect();
+
+    for seg in initial_segments {
         let client = client.clone();
         let url = opts.url.clone();
         let part_path = part_path.clone();
         let sidecar_path = sidecar_path.clone();
         let shared_state = shared_state.clone();
         let counter = downloaded_counter.clone();
+        let stolen_cnt = stolen_counter.clone();
         let progress = opts.progress.clone();
         let max_retries = opts.max_retries;
 
         set.spawn(async move {
-            download_segment(
-                client,
-                url,
-                part_path,
-                sidecar_path,
-                shared_state,
-                counter,
-                progress,
-                total_size,
-                seg.id,
-                seg.start,
-                seg.end,
-                seg.downloaded,
-                max_retries,
-            )
-            .await
+            let mut current = seg;
+            loop {
+                download_segment(
+                    &client,
+                    &url,
+                    &part_path,
+                    &sidecar_path,
+                    &shared_state,
+                    &counter,
+                    &progress,
+                    total_size,
+                    current.id,
+                    current.start,
+                    current.downloaded,
+                    max_retries,
+                )
+                .await?;
+
+                // Try to steal the tail of the slowest remaining segment!
+                let next_seg = {
+                    let mut guard = shared_state.lock().await;
+                    let stolen = guard.try_steal_segment(min_steal_bytes);
+                    if stolen.is_some() {
+                        let _ = guard.save_atomic(&sidecar_path);
+                    }
+                    stolen
+                };
+
+                match next_seg {
+                    Some(stolen) => {
+                        stolen_cnt.fetch_add(1, Ordering::Relaxed);
+                        debug!(
+                            new_seg_id = stolen.id,
+                            start = stolen.start,
+                            end = stolen.end,
+                            "Dynamically stole segment tail"
+                        );
+                        current = stolen;
+                    }
+                    None => break,
+                }
+            }
+            Ok::<(), PrismError>(())
         });
     }
 
@@ -360,29 +593,35 @@ async fn download_segmented(
     fs::rename(&part_path, output_path)?;
     let _ = fs::remove_file(&sidecar_path);
 
-    Ok(())
+    Ok(stolen_counter.load(Ordering::Relaxed) as usize)
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn download_segment(
-    client: Client,
-    url: String,
-    part_path: PathBuf,
-    sidecar_path: PathBuf,
-    shared_state: Arc<Mutex<DownloadState>>,
-    counter: Arc<AtomicU64>,
-    progress: Option<ProgressCallback>,
+    client: &Client,
+    url: &str,
+    part_path: &Path,
+    sidecar_path: &Path,
+    shared_state: &Arc<Mutex<DownloadState>>,
+    counter: &Arc<AtomicU64>,
+    progress: &Option<ProgressCallback>,
     total_size: u64,
     seg_id: usize,
     seg_start: u64,
-    seg_end: u64,
     mut seg_downloaded: u64,
     max_retries: usize,
 ) -> Result<()> {
-    let seg_total = seg_end.saturating_sub(seg_start) + 1;
     let mut attempt = 0usize;
 
     loop {
+        let mut seg_end = {
+            let guard = shared_state.lock().await;
+            match guard.segments.get(seg_id) {
+                Some(s) => s.end,
+                None => return Ok(()),
+            }
+        };
+        let mut seg_total = seg_end.saturating_sub(seg_start) + 1;
         if seg_downloaded >= seg_total {
             return Ok(());
         }
@@ -391,7 +630,7 @@ async fn download_segment(
         let range_header = format!("bytes={range_start}-{seg_end}");
         debug!(seg_id, %range_header, attempt, "Fetching segment");
 
-        let resp = match client.get(&url).header(RANGE, &range_header).send().await {
+        let resp = match client.get(url).header(RANGE, &range_header).send().await {
             Ok(r) => r,
             Err(e) if attempt < max_retries => {
                 attempt += 1;
@@ -410,15 +649,15 @@ async fn download_segment(
             }
             return Err(PrismError::UnexpectedStatus {
                 status: resp.status().as_u16(),
-                url,
+                url: url.to_string(),
             });
         }
 
         // Each worker holds its own File handle so positioned writes stay race-free on Windows & Unix.
-        let file = OpenOptions::new().write(true).open(&part_path)?;
+        let file = OpenOptions::new().write(true).open(part_path)?;
         let mut stream = resp.bytes_stream();
         let mut write_offset = range_start;
-        let mut since_checkpoint = 0u64;
+        let mut since_sync = 0u64;
 
         let mut failed: Option<PrismError> = None;
         while let Some(chunk_res) = stream.next().await {
@@ -429,6 +668,10 @@ async fn download_segment(
                     break;
                 }
             };
+
+            if write_offset > seg_end {
+                break;
+            }
 
             let remaining = (seg_end - write_offset + 1) as usize;
             let slice = if chunk.len() > remaining {
@@ -441,20 +684,23 @@ async fn download_segment(
             let n = slice.len() as u64;
             write_offset += n;
             seg_downloaded += n;
-            since_checkpoint += n;
+            since_sync += n;
 
             let total_done = counter.fetch_add(n, Ordering::Relaxed) + n;
-            if let Some(cb) = &progress {
+            if let Some(cb) = progress {
                 cb(total_done, Some(total_size));
             }
 
-            if since_checkpoint >= 512 * 1024 {
-                since_checkpoint = 0;
+            // Periodically sync progress AND observe if another worker stole our tail!
+            if since_sync >= 256 * 1024 {
+                since_sync = 0;
                 let mut guard = shared_state.lock().await;
                 if let Some(s) = guard.segments.get_mut(seg_id) {
                     s.downloaded = seg_downloaded;
+                    seg_end = s.end;
+                    seg_total = s.total_bytes();
                 }
-                let _ = guard.save_atomic(&sidecar_path);
+                let _ = guard.save_atomic(sidecar_path);
             }
 
             if seg_downloaded >= seg_total {
@@ -466,9 +712,12 @@ async fn download_segment(
         {
             let mut guard = shared_state.lock().await;
             if let Some(s) = guard.segments.get_mut(seg_id) {
-                s.downloaded = seg_downloaded;
+                // Clamp in case a thief shrunk `s.end` while the final chunk was in flight.
+                s.downloaded = seg_downloaded.min(s.total_bytes());
+                seg_end = s.end;
+                seg_total = s.total_bytes();
             }
-            let _ = guard.save_atomic(&sidecar_path);
+            let _ = guard.save_atomic(sidecar_path);
         }
 
         if let Some(err) = failed {

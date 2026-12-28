@@ -3,7 +3,9 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use prism_core::{download_file, extract_zip_parallel, DownloadOptions};
+use prism_core::{
+    convert_file, download_file, extract_archive, is_supported_archive, DownloadOptions,
+};
 use serde::Serialize;
 use tokio::runtime::Handle;
 
@@ -15,6 +17,7 @@ pub enum DownloadStatus {
     Queued,
     Downloading,
     Extracting,
+    Converting,
     Completed,
     Failed,
 }
@@ -30,8 +33,11 @@ pub struct DownloadEntry {
     pub downloaded_bytes: u64,
     pub total_bytes: Option<u64>,
     pub speed_bps: f64,
+    pub eta_seconds: Option<u64>,
     pub status: DownloadStatus,
     pub used_segments: usize,
+    pub stolen_segments: usize,
+    pub note: Option<String>,
     pub error: Option<String>,
 }
 
@@ -87,7 +93,10 @@ impl DownloadManager {
         self.inner.lock().unwrap().entries.iter().any(|e| {
             matches!(
                 e.status,
-                DownloadStatus::Queued | DownloadStatus::Downloading | DownloadStatus::Extracting
+                DownloadStatus::Queued
+                    | DownloadStatus::Downloading
+                    | DownloadStatus::Extracting
+                    | DownloadStatus::Converting
             )
         })
     }
@@ -100,7 +109,10 @@ impl DownloadManager {
             let id = state.next_id;
             state.next_id += 1;
 
-            let connections = req.connections.unwrap_or(state.config.connections).clamp(1, 16);
+            let connections = req
+                .connections
+                .unwrap_or(state.config.connections)
+                .clamp(1, 16);
             let auto_extract = req.auto_extract.unwrap_or(state.config.auto_extract_zip);
 
             let filename = req
@@ -122,8 +134,11 @@ impl DownloadManager {
                 downloaded_bytes: 0,
                 total_bytes: None,
                 speed_bps: 0.0,
+                eta_seconds: None,
                 status: DownloadStatus::Queued,
                 used_segments: connections,
+                stolen_segments: 0,
+                note: None,
                 error: None,
             };
             state.entries.push(entry.clone());
@@ -140,7 +155,9 @@ impl DownloadManager {
             if let Some(entry) = state.entries.iter_mut().find(|e| e.id == id) {
                 entry.status = DownloadStatus::Queued;
                 entry.error = None;
+                entry.note = None;
                 entry.speed_bps = 0.0;
+                entry.eta_seconds = None;
                 Some((
                     entry.url.clone(),
                     entry.output_path.clone(),
@@ -164,6 +181,7 @@ impl DownloadManager {
                 if matches!(entry.status, DownloadStatus::Completed | DownloadStatus::Failed) {
                     entry.status = DownloadStatus::Extracting;
                     entry.error = None;
+                    entry.note = Some("Extracting archive...".to_string());
                     Some(entry.output_path.clone())
                 } else {
                     None
@@ -177,17 +195,66 @@ impl DownloadManager {
             let inner = self.inner.clone();
             self.rt.spawn_blocking(move || {
                 let dest = extract_dest_for(&path);
-                let result = extract_zip_parallel(&path, &dest);
+                let result = extract_archive(&path, &dest);
                 let mut state = inner.lock().unwrap();
                 if let Some(entry) = state.entries.iter_mut().find(|e| e.id == id) {
                     match result {
-                        Ok(_) => {
+                        Ok(report) => {
                             entry.status = DownloadStatus::Completed;
                             entry.error = None;
+                            entry.note = Some(format!(
+                                "Extracted {} file(s) to {}",
+                                report.files_extracted,
+                                dest.file_name().unwrap_or_default().to_string_lossy()
+                            ));
                         }
                         Err(err) => {
                             entry.status = DownloadStatus::Failed;
+                            entry.note = None;
                             entry.error = Some(format!("Extraction failed: {err}"));
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    pub fn convert_now(&self, id: u64, target_ext: String) {
+        let path_opt = {
+            let mut state = self.inner.lock().unwrap();
+            if let Some(entry) = state.entries.iter_mut().find(|e| e.id == id) {
+                if matches!(entry.status, DownloadStatus::Completed | DownloadStatus::Failed) {
+                    entry.status = DownloadStatus::Converting;
+                    entry.error = None;
+                    entry.note = Some(format!("Converting to .{target_ext}..."));
+                    Some(entry.output_path.clone())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+
+        if let Some(path) = path_opt {
+            let inner = self.inner.clone();
+            self.rt.spawn_blocking(move || {
+                let result = convert_file(&path, &target_ext, None);
+                let mut state = inner.lock().unwrap();
+                if let Some(entry) = state.entries.iter_mut().find(|e| e.id == id) {
+                    match result {
+                        Ok(out_path) => {
+                            entry.status = DownloadStatus::Completed;
+                            entry.error = None;
+                            entry.note = Some(format!(
+                                "Converted to {}",
+                                out_path.file_name().unwrap_or_default().to_string_lossy()
+                            ));
+                        }
+                        Err(err) => {
+                            entry.status = DownloadStatus::Failed;
+                            entry.note = None;
+                            entry.error = Some(err.to_string());
                         }
                     }
                 }
@@ -263,11 +330,20 @@ impl DownloadManager {
                     tr.2
                 };
 
+                let eta_seconds = match total {
+                    Some(t) if t > done && speed_bps > 1.0 => {
+                        Some(((t - done) as f64 / speed_bps).ceil() as u64)
+                    }
+                    Some(t) if t <= done => Some(0),
+                    _ => None,
+                };
+
                 let mut state = inner_cb.lock().unwrap();
                 if let Some(entry) = state.entries.iter_mut().find(|e| e.id == id) {
                     entry.downloaded_bytes = done;
                     entry.total_bytes = total;
                     entry.speed_bps = speed_bps;
+                    entry.eta_seconds = eta_seconds;
                 }
             });
 
@@ -278,22 +354,22 @@ impl DownloadManager {
 
             match download_file(opts).await {
                 Ok(res) => {
-                    let is_zip = res
-                        .output_path
-                        .extension()
-                        .and_then(|s| s.to_str())
-                        .map(|s| s.eq_ignore_ascii_case("zip"))
-                        .unwrap_or(false);
+                    let is_archive = is_supported_archive(&res.output_path);
 
                     {
                         let mut state = inner.lock().unwrap();
                         if let Some(entry) = state.entries.iter_mut().find(|e| e.id == id) {
                             entry.output_path = res.output_path.clone();
+                            if let Some(name) = res.output_path.file_name() {
+                                entry.filename = name.to_string_lossy().to_string();
+                            }
                             entry.downloaded_bytes = res.bytes_written;
                             entry.total_bytes = Some(res.bytes_written);
                             entry.used_segments = res.used_segments;
+                            entry.stolen_segments = res.stolen_segments;
                             entry.speed_bps = 0.0;
-                            entry.status = if auto_extract && is_zip {
+                            entry.eta_seconds = Some(0);
+                            entry.status = if auto_extract && is_archive {
                                 DownloadStatus::Extracting
                             } else {
                                 DownloadStatus::Completed
@@ -301,18 +377,22 @@ impl DownloadManager {
                         }
                     }
 
-                    if auto_extract && is_zip {
-                        let zip_path = res.output_path;
-                        let dest = extract_dest_for(&zip_path);
+                    if auto_extract && is_archive {
+                        let archive_path = res.output_path;
+                        let dest = extract_dest_for(&archive_path);
                         let extract_res = tokio::task::spawn_blocking(move || {
-                            extract_zip_parallel(&zip_path, &dest)
+                            extract_archive(&archive_path, &dest)
                         })
                         .await;
 
                         let mut state = inner.lock().unwrap();
                         if let Some(entry) = state.entries.iter_mut().find(|e| e.id == id) {
                             match extract_res {
-                                Ok(Ok(_)) => entry.status = DownloadStatus::Completed,
+                                Ok(Ok(report)) => {
+                                    entry.status = DownloadStatus::Completed;
+                                    entry.note =
+                                        Some(format!("Extracted {} file(s)", report.files_extracted));
+                                }
                                 Ok(Err(e)) => {
                                     entry.status = DownloadStatus::Failed;
                                     entry.error = Some(format!("Extraction failed: {e}"));
@@ -330,6 +410,7 @@ impl DownloadManager {
                     if let Some(entry) = state.entries.iter_mut().find(|e| e.id == id) {
                         entry.status = DownloadStatus::Failed;
                         entry.speed_bps = 0.0;
+                        entry.eta_seconds = None;
                         entry.error = Some(err.to_string());
                     }
                 }
@@ -339,16 +420,29 @@ impl DownloadManager {
 }
 
 fn guess_filename_from_url(url: &str) -> String {
+    if url.to_ascii_lowercase().starts_with("magnet:?") {
+        return "torrent-download".to_string();
+    }
     let clean = url.split('?').next().unwrap_or(url);
     let name = clean.rsplit('/').next().unwrap_or("download.bin");
     if name.is_empty() {
-        "download.bin".to_string()
+        "index.html".to_string()
     } else {
         name.to_string()
     }
 }
 
 fn extract_dest_for(archive_path: &Path) -> PathBuf {
+    let name = archive_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_string();
+    for suffix in [".tar.gz", ".tar.zst", ".tar.bz2", ".tar.xz"] {
+        if name.to_ascii_lowercase().ends_with(suffix) && name.len() > suffix.len() {
+            return archive_path.with_file_name(&name[..name.len() - suffix.len()]);
+        }
+    }
     let stem = archive_path
         .file_stem()
         .unwrap_or_default()

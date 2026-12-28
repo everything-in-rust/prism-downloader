@@ -10,13 +10,13 @@ const DEFAULT_SETTINGS = {
 };
 
 const TYPE_EXTENSIONS = {
-  archives: ["zip", "rar", "7z", "tar", "gz", "xz", "bz2", "zst"],
+  archives: ["zip", "rar", "7z", "tar", "gz", "tgz", "xz", "txz", "bz2", "zst", "tzst"],
   installers: ["exe", "msi", "dmg", "pkg", "deb", "rpm", "appimage", "apk"],
-  media: ["mp4", "mkv", "mov", "avi", "webm", "mp3", "flac", "wav", "m4a"],
-  images: ["iso", "img", "bin", "vhd", "vhdx"],
+  media: ["mp4", "mkv", "mov", "avi", "webm", "flv", "m3u8", "mp3", "flac", "wav", "m4a", "ogg", "opus"],
+  images: ["iso", "img", "bin", "vhd", "vhdx", "png", "jpg", "jpeg", "webp", "gif", "bmp", "tiff"],
 };
 
-const recentlyCanceled = new Set();
+const handlingIds = new Set();
 
 async function getSettings() {
   const stored = await chrome.storage.sync.get(DEFAULT_SETTINGS);
@@ -33,14 +33,12 @@ function getFileExtension(item) {
 }
 
 function matchesRule(item, settings) {
-  // Check minimum file size when browser already knows the byte length.
   const minBytes = Math.max(0, Number(settings.minSizeMB) || 0) * 1024 * 1024;
   const knownSize = item.totalBytes > 0 ? item.totalBytes : item.fileSize > 0 ? item.fileSize : 0;
   if (minBytes > 0 && knownSize > 0 && knownSize < minBytes) {
     return false;
   }
 
-  // Check file type filter unless "all file types" is enabled.
   if (!settings.allFileTypes) {
     const allowedGroups = Array.isArray(settings.fileTypes) ? settings.fileTypes : [];
     const ext = getFileExtension(item);
@@ -87,7 +85,7 @@ chrome.runtime.onInstalled.addListener((details) => {
   chrome.contextMenus.create({
     id: "prism-download-link",
     title: "Download with Prism",
-    contexts: ["link"],
+    contexts: ["link", "video", "audio", "image", "page"],
   });
 
   if (details.reason === "install") {
@@ -96,11 +94,13 @@ chrome.runtime.onInstalled.addListener((details) => {
 });
 
 chrome.contextMenus.onClicked.addListener(async (info) => {
-  if (info.menuItemId !== "prism-download-link" || !info.linkUrl) return;
+  if (info.menuItemId !== "prism-download-link") return;
+  const targetUrl = info.linkUrl || info.srcUrl || info.pageUrl;
+  if (!targetUrl) return;
   const settings = await getSettings();
   try {
     await sendToPrism({
-      url: info.linkUrl,
+      url: targetUrl,
       referrer: info.pageUrl,
       connections: settings.connections,
       autoExtract: settings.autoExtract,
@@ -109,7 +109,7 @@ chrome.contextMenus.onClicked.addListener(async (info) => {
       type: "basic",
       iconUrl: chrome.runtime.getURL("icons/icon128.png"),
       title: "Sent to Prism Downloader",
-      message: info.linkUrl,
+      message: targetUrl,
     });
   } catch (err) {
     console.warn("Prism bridge unreachable:", err);
@@ -117,35 +117,59 @@ chrome.contextMenus.onClicked.addListener(async (info) => {
 });
 
 chrome.downloads.onCreated.addListener(async (item) => {
-  if (!item.url || (!item.url.startsWith("http://") && !item.url.startsWith("https://"))) {
+  const rawUrl = item.finalUrl || item.url || "";
+  if (
+    !rawUrl.startsWith("http://") &&
+    !rawUrl.startsWith("https://") &&
+    !rawUrl.toLowerCase().startsWith("magnet:?")
+  ) {
     return;
   }
-  if (recentlyCanceled.has(item.id)) return;
+  if (handlingIds.has(item.id)) return;
 
   const settings = await getSettings();
   if (!settings.interceptEnabled) return;
   if (!matchesRule(item, settings)) return;
 
-  // Respect desktop autopilot state: if app is closed or paused, let the browser handle it.
-  const health = await fetchPrismHealth();
-  if (!health || health.autopilot_enabled === false) return;
-
-  const url = item.finalUrl || item.url;
+  // Pause Chrome's download immediately so it doesn't waste bandwidth while checking Prism.
+  handlingIds.add(item.id);
+  let paused = false;
   try {
-    recentlyCanceled.add(item.id);
+    const health = await fetchPrismHealth();
+    if (!health || health.autopilot_enabled === false) {
+      return;
+    }
+
+    try {
+      await chrome.downloads.pause(item.id);
+      paused = true;
+    } catch {
+      // Some downloads cannot be paused before metadata finishes; cancel handles them below.
+    }
+
     await sendToPrism({
-      url,
+      url: rawUrl,
       filename: item.filename ? item.filename.split(/[\\/]/).pop() : null,
       referrer: item.referrer || null,
       connections: settings.connections,
       autoExtract: settings.autoExtract,
     });
+
+    // Fully stop and remove the duplicate download from Chrome so only Prism downloads it!
     await chrome.downloads.cancel(item.id);
     await chrome.downloads.erase({ id: item.id });
+    paused = false;
   } catch (err) {
-    console.warn("Failed to hand off download to Prism, keeping browser download:", err);
+    console.warn("Failed to hand off download to Prism, resuming browser download:", err);
+    if (paused) {
+      try {
+        await chrome.downloads.resume(item.id);
+      } catch {
+        // Ignore if already completed/canceled.
+      }
+    }
   } finally {
-    setTimeout(() => recentlyCanceled.delete(item.id), 5000);
+    setTimeout(() => handlingIds.delete(item.id), 5000);
   }
 });
 

@@ -100,12 +100,23 @@ async function refresh() {
         } else if (item.status === "extracting") {
           statusClass = "extracting";
           label = "Extracting";
+        } else if (item.status === "converting") {
+          statusClass = "extracting";
+          label = "Converting";
         } else if (item.status === "failed") {
           statusClass = "failed";
           label = "Failed";
+        } else if (item.status === "downloading") {
+          const speed = item.speed_bps > 0 ? ` · ${formatBytes(item.speed_bps)}/s` : "";
+          const eta = item.eta_seconds > 0 ? ` · ${formatEta(item.eta_seconds)}` : "";
+          label = `${pct}%${speed}${eta}`;
         }
 
-        const showBar = item.status === "downloading" || item.status === "queued" || item.status === "extracting";
+        const showBar =
+          item.status === "downloading" ||
+          item.status === "queued" ||
+          item.status === "extracting" ||
+          item.status === "converting";
         return `
           <div class="item">
             <div class="item-top">
@@ -114,7 +125,7 @@ async function refresh() {
             </div>
             ${
               showBar
-                ? `<div class="bar"><div class="bar-fill ${item.status === "extracting" ? "extracting" : ""}" style="width:${pct}%"></div></div>`
+                ? `<div class="bar"><div class="bar-fill ${item.status === "extracting" || item.status === "converting" ? "extracting" : ""}" style="width:${pct}%"></div></div>`
                 : ""
             }
           </div>
@@ -126,6 +137,24 @@ async function refresh() {
     statusText.textContent = "Offline";
     autopilotDesc.textContent = "Open Prism desktop to link";
   }
+}
+
+function formatBytes(bytes) {
+  if (!bytes || bytes <= 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB"];
+  let i = 0;
+  let val = bytes;
+  while (val >= 1024 && i < units.length - 1) {
+    val /= 1024;
+    i += 1;
+  }
+  return `${val.toFixed(i === 0 ? 0 : 1)} ${units[i]}`;
+}
+
+function formatEta(seconds) {
+  if (seconds >= 3600) return `${Math.floor(seconds / 3600)}h ${Math.floor((seconds % 3600) / 60)}m`;
+  if (seconds >= 60) return `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
+  return `${seconds}s`;
 }
 
 function escapeHtml(str) {

@@ -27,6 +27,12 @@ pub enum PrismError {
 
     #[error("Invalid download configuration: {0}")]
     InvalidConfig(String),
+
+    #[error("Unsupported format or missing helper tool: {0}")]
+    Unsupported(String),
+
+    #[error("Conversion failed: {0}")]
+    Conversion(String),
 }
 
 pub type Result<T> = std::result::Result<T, PrismError>;

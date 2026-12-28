@@ -19,7 +19,13 @@ struct ApiAddRequest {
 }
 
 /// Starts the localhost HTTP/JSON bridge used by the Manifest V3 browser extension.
-pub fn spawn_bridge(manager: DownloadManager, rt: &tokio::runtime::Handle, online: Arc<AtomicBool>) {
+pub fn spawn_bridge(
+    manager: DownloadManager,
+    rt: &tokio::runtime::Handle,
+    online: Arc<AtomicBool>,
+    show_requested: Arc<AtomicBool>,
+    wake_ctx: eframe::egui::Context,
+) {
     rt.spawn(async move {
         let listener = match TcpListener::bind(BRIDGE_ADDR).await {
             Ok(l) => {
@@ -38,8 +44,10 @@ pub fn spawn_bridge(manager: DownloadManager, rt: &tokio::runtime::Handle, onlin
             match listener.accept().await {
                 Ok((stream, _addr)) => {
                     let mgr = manager.clone();
+                    let show_flag = show_requested.clone();
+                    let ctx = wake_ctx.clone();
                     tokio::spawn(async move {
-                        let _ = handle_connection(stream, mgr).await;
+                        let _ = handle_connection(stream, mgr, show_flag, ctx).await;
                     });
                 }
                 Err(err) => {
@@ -50,7 +58,12 @@ pub fn spawn_bridge(manager: DownloadManager, rt: &tokio::runtime::Handle, onlin
     });
 }
 
-async fn handle_connection(mut stream: TcpStream, manager: DownloadManager) -> std::io::Result<()> {
+async fn handle_connection(
+    mut stream: TcpStream,
+    manager: DownloadManager,
+    show_requested: Arc<AtomicBool>,
+    wake_ctx: eframe::egui::Context,
+) -> std::io::Result<()> {
     let mut buf = Vec::with_capacity(4096);
     let mut temp = [0u8; 2048];
     let header_end;
@@ -137,13 +150,21 @@ async fn handle_connection(mut stream: TcpStream, manager: DownloadManager) -> s
             send_json(&mut stream, 200, "OK", &json).await?;
         }
         ("POST", "/api/downloads") => match serde_json::from_slice::<ApiAddRequest>(body) {
-            Ok(req) if req.url.starts_with("http://") || req.url.starts_with("https://") => {
+            Ok(req)
+                if req.url.starts_with("http://")
+                    || req.url.starts_with("https://")
+                    || req.url.to_ascii_lowercase().starts_with("magnet:?") =>
+            {
                 let entry = manager.enqueue(NewDownloadRequest {
                     url: req.url,
                     filename: req.filename,
                     connections: req.connections,
                     auto_extract: req.auto_extract,
                 });
+                // Pop Prism to the foreground immediately when the browser hands off a download!
+                show_requested.store(true, Ordering::Relaxed);
+                wake_ctx.request_repaint();
+
                 let json = serde_json::to_string(&entry).unwrap_or_else(|_| "{}".into());
                 send_json(&mut stream, 201, "Created", &json).await?;
             }
