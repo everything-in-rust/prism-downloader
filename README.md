@@ -17,9 +17,9 @@ Regular users **do not** need to install Rust. Download directly from the latest
 
 | Platform | Direct Download (Build Artifact) | How to install |
 | --- | --- | --- |
-| **Windows (x64)** | [**prism-downloader-windows-x64**](https://github.com/open-sorcerer-lab/prism-downloader/actions/runs/52100381732/artifacts/17973000912) | Unzip and run `prism-downloader-setup-windows-x64.exe` (or run `prism-app.exe` directly). |
-| **macOS (Apple Silicon)** | [**prism-downloader-macos-arm64**](https://github.com/open-sorcerer-lab/prism-downloader/actions/runs/52100381732/artifacts/17972990371) | Unzip, open `prism-downloader-macos-arm64.dmg`, and drag **Prism Downloader** into **Applications**. |
-| **Linux (x64)** | [**prism-downloader-linux-x64**](https://github.com/open-sorcerer-lab/prism-downloader/actions/runs/52100381732/artifacts/17972083909) | Unzip and run `./install.sh` — installs binaries, icon, app menu entry, and Desktop shortcut. |
+| **Windows (x64)** | [**prism-downloader-windows-x64**](https://github.com/open-sorcerer-lab/prism-downloader/actions/runs/52227517858/artifacts/18023700057) | Unzip and run `prism-downloader-setup-windows-x64.exe` (or run `prism-app.exe` directly). |
+| **macOS (Apple Silicon)** | [**prism-downloader-macos-arm64**](https://github.com/open-sorcerer-lab/prism-downloader/actions/runs/52227517858/artifacts/18021958775) | Unzip, open `prism-downloader-macos-arm64.dmg`, and drag **Prism Downloader** into **Applications**. |
+| **Linux (x64)** | [**prism-downloader-linux-x64**](https://github.com/open-sorcerer-lab/prism-downloader/actions/runs/52227517858/artifacts/18021718928) | Unzip and run `./install.sh` — installs binaries, icon, app menu entry, and Desktop shortcut. |
 
 *Note: GitHub Actions artifact links require signing in to GitHub and expire after 90 days. Once `v0.1.0` is published on [**Releases**](https://github.com/open-sorcerer-lab/prism-downloader/releases), public one-click downloads will be available there.*
 
