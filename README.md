@@ -48,33 +48,18 @@ Prism's built-in **2-step Setup Wizard** walks anyone through this in 30 seconds
 ## Why Prism Downloader?
 
 - **Dynamic Work Stealing (NEW!):** When a fast connection finishes its chunk early, Prism **dynamically splits the slowest remaining chunk in half** and jumps in to help—keeping every single stream maxed out to the very last byte!
+- **Zero Manual Prerequisites (NEW!):** No terminal commands or separate installs required!
+  - **Built-in pure Rust:** direct downloads with dynamic work stealing, parallel **`.m3u8` (HLS)** streams, **`.zip` / `.7z` / `.tar` / `.tar.gz` / `.tar.zst` / `.tar.xz` / `.tar.bz2` / `.gz` / `.zst` / `.xz` / `.bz2`** extraction, and **image conversion** (`.png`, `.jpg`, `.webp`, `.gif`, `.bmp`, `.ico`, `.tiff`).
+  - **Auto-fetched on first use:** `ffmpeg` (video/audio conversion like `.mp4 → .mp3`), `yt-dlp` (YouTube/Vimeo/TikTok), and `aria2c` (Windows torrents/magnet) download silently into Prism's app-data `bin/` folder the first time you use them—while keeping the installer tiny!
 - **Downloads Literally Anything:**
   - **Direct HTTP/HTTPS** of any file type (`.mp4`, `.mp3`, `.html`, `.pdf`, `.zip`, `.iso`, anything—even without `Content-Length` or `Range` headers!).
-  - **Streaming Media** (`.m3u8`, `.mpd`, YouTube, Vimeo, Twitch, TikTok, etc.) via optional local `yt-dlp`.
-  - **Torrents & Magnet Links** (`magnet:?`, `.torrent`) via optional local `aria2c`.
+  - **HLS Streams (`.m3u8`)** natively in parallel pure Rust.
+  - **Video Pages** (YouTube, Vimeo, Twitch, TikTok, `.mpd`) via auto-fetched `yt-dlp`.
+  - **Torrents & Magnet Links** (`magnet:?`, `.torrent`) via auto-fetched `aria2c`.
 - **Zero-Merge Positioned Writes:** Preallocates one `.part` file and writes chunks directly to their final byte offsets—zero slow post-download part merging!
-- **Multi-Format Fast Extraction (NEW!):**
-  - **Built-in pure Rust:** parallel multi-threaded **`.zip`** (`rayon`, zip-slip safe), plus **`.tar`**, **`.tar.gz`/`.tgz`**, **`.tar.zst`/`.tzst`**, **`.gz`**, and **`.zst`**.
-  - **System fallback:** **`.7z`**, **`.rar`**, **`.tar.xz`**, and **`.tar.bz2`** when `7z` or `tar` is installed.
-- **Built-in File & Media Converter (NEW!):**
-  - **Images (100% built-in pure Rust, works offline!):** convert between `.png`, `.jpg`, `.webp`, `.gif`, `.bmp`, `.ico`, and `.tiff`.
-  - **Audio & Video (via optional `ffmpeg`):** `.mp4 → .mp3`, `.mkv → .mp4`, `.wav → .flac`, `.m4a → .mp3`, `.mp4 → .gif`, and more—right from a single **Convert** menu on completed downloads!
 - **Instant Browser Takeover + Live ETA:** Stops Chrome's duplicate download, brings Prism straight to the front, and shows live **MB/s, ETA, stream count, and stolen chunk count**—both in the desktop app and in the extension popup.
 - **True Cross-OS Autopilot:** One-time setup, native **system tray** background mode, Desktop shortcut & login autostart across **Windows, macOS, and Linux**.
 - **Crash-Safe Resume & SHA-256 Verification:** Atomic `.prism.json` state files + optional integrity verification.
-
----
-
-## Optional Power-User Helpers
-Prism works great **out of the box** for direct downloads, dynamic work stealing, ZIP/TAR/GZ/ZST extraction, and image conversion. To unlock video conversion, streaming sites, or torrents, optionally install:
-
-| Tool | Unlocks | Quick Install |
-| --- | --- | --- |
-| **`ffmpeg`** | Video/audio conversion (`.mp4 → .mp3`, `.mkv → .mp4`, etc.) | `winget install Gyan.FFmpeg` · `brew install ffmpeg` · `sudo apt install ffmpeg` |
-| **`yt-dlp`** | Streaming video downloads (`.m3u8`, YouTube, etc.) | `winget install yt-dlp.yt-dlp` · `brew install yt-dlp` · `pip install yt-dlp` |
-| **`aria2c`** | Torrent & `magnet:` downloads | `winget install aria2.aria2` · `brew install aria2` · `sudo apt install aria2` |
-
-*Prism's **Settings** page automatically detects which helpers are ready on your machine.*
 
 ---
 

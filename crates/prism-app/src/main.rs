@@ -788,10 +788,10 @@ impl PrismApp {
         let tools = prism_core::available_tools();
         ui.label(
             RichText::new(format!(
-                "Images (built-in) · ffmpeg: {} · yt-dlp: {} · aria2c: {}",
-                if tools.ffmpeg { "ready" } else { "not installed" },
-                if tools.ytdlp { "ready" } else { "not installed" },
-                if tools.aria2c { "ready" } else { "not installed" },
+                "Direct/HLS/.7z/ZIP/Images (built-in) · ffmpeg: {} · yt-dlp: {} · aria2c: {}",
+                if tools.ffmpeg { "cached" } else { "auto-downloads on use" },
+                if tools.ytdlp { "cached" } else { "auto-downloads on use" },
+                if tools.aria2c { "cached" } else { "auto-downloads on use" },
             ))
             .size(12.0)
             .color(TEXT_SECONDARY),
@@ -799,7 +799,7 @@ impl PrismApp {
         ui.add_space(2.0);
         ui.label(
             RichText::new(
-                "Direct downloads, dynamic work stealing, ZIP/TAR/GZ/ZST extraction, and image conversion work built-in. Install optional ffmpeg, yt-dlp, or aria2c for video/audio conversion, streaming sites, or torrents.",
+                "No manual installs needed. Prism handles .zip/.7z/.tar.*/.gz/.zst/.xz/.bz2, .m3u8 streams, and image conversions natively, and auto-fetches ffmpeg/yt-dlp/aria2c the first time you need them.",
             )
             .size(11.5)
             .color(TEXT_MUTED),

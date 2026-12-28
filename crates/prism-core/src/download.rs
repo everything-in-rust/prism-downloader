@@ -16,6 +16,7 @@ use tracing::{debug, info, warn};
 
 use crate::error::{PrismError, Result};
 use crate::state::{DownloadState, SegmentState};
+use crate::tools;
 
 /// Callback used by CLI or GUI frontends to display progress.
 pub type ProgressCallback = Arc<dyn Fn(u64, Option<u64>) + Send + Sync>;
@@ -91,6 +92,9 @@ pub async fn download_file(opts: DownloadOptions) -> Result<DownloadResult> {
     let trimmed = opts.url.trim();
     if is_torrent_source(trimmed) {
         return download_with_aria2(opts).await;
+    }
+    if is_hls_manifest(trimmed) {
+        return download_hls_native(opts).await;
     }
     if is_streaming_source(trimmed) {
         return download_with_ytdlp(opts).await;
@@ -179,6 +183,11 @@ pub fn is_torrent_source(url: &str) -> bool {
         || lower.split('?').next().unwrap_or("").ends_with(".torrent")
 }
 
+pub fn is_hls_manifest(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.split('?').next().unwrap_or("").ends_with(".m3u8")
+}
+
 pub fn is_streaming_source(url: &str) -> bool {
     let lower = url.to_ascii_lowercase();
     let path_only = lower.split('?').next().unwrap_or("");
@@ -192,20 +201,111 @@ pub fn is_streaming_source(url: &str) -> bool {
         || lower.contains("tiktok.com/")
 }
 
-fn tool_exists(bin: &str) -> bool {
-    Command::new(bin)
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+/// Native pure-Rust parallel HLS (`.m3u8`) downloader — zero external tools required.
+async fn download_hls_native(opts: DownloadOptions) -> Result<DownloadResult> {
+    let client = Client::builder()
+        .user_agent(concat!("PrismDownloader/", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(Duration::from_secs(20))
+        .build()?;
+
+    let mut playlist_url = opts.url.trim().to_string();
+    let mut text = client.get(&playlist_url).send().await?.text().await?;
+
+    // If this is a master playlist, pick the last (usually highest-quality) variant playlist.
+    if text.contains("#EXT-X-STREAM-INF") {
+        let variant_rel = text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .last()
+            .ok_or_else(|| PrismError::Io(io::Error::new(io::ErrorKind::InvalidData, "Empty HLS master playlist")))?;
+        playlist_url = resolve_relative_url(&playlist_url, variant_rel);
+        text = client.get(&playlist_url).send().await?.text().await?;
+    }
+
+    let segments: Vec<String> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(|l| resolve_relative_url(&playlist_url, l))
+        .collect();
+
+    if segments.is_empty() {
+        return Err(PrismError::Io(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "HLS playlist contained no media segments",
+        )));
+    }
+
+    let output_path = opts
+        .output_path
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("stream.ts"));
+    if let Some(parent) = output_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+
+    let total_segs = segments.len();
+    let concurrency = opts.connections.clamp(1, 16);
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(concurrency));
+    let mut join_set = JoinSet::new();
+
+    for (idx, seg_url) in segments.into_iter().enumerate() {
+        let c = client.clone();
+        let sem = semaphore.clone();
+        join_set.spawn(async move {
+            let _permit = sem.acquire().await.map_err(|e| PrismError::Io(io::Error::new(io::ErrorKind::Other, e)))?;
+            let bytes = c.get(&seg_url).send().await?.bytes().await?;
+            Ok::<(usize, Vec<u8>), PrismError>((idx, bytes.to_vec()))
+        });
+    }
+
+    let mut ordered: Vec<Option<Vec<u8>>> = vec![None; total_segs];
+    let mut done_bytes = 0u64;
+    while let Some(res) = join_set.join_next().await {
+        let (idx, data) = res
+            .map_err(|e| PrismError::Io(io::Error::new(io::ErrorKind::Other, e)))??;
+        done_bytes += data.len() as u64;
+        ordered[idx] = Some(data);
+        if let Some(cb) = &opts.progress {
+            cb(done_bytes, None);
+        }
+    }
+
+    let mut out = File::create(&output_path)?;
+    for chunk in ordered.into_iter().flatten() {
+        std::io::Write::write_all(&mut out, &chunk)?;
+    }
+
+    if let Some(cb) = &opts.progress {
+        cb(done_bytes, Some(done_bytes));
+    }
+
+    Ok(DownloadResult {
+        output_path,
+        bytes_written: done_bytes,
+        used_segments: concurrency,
+        stolen_segments: 0,
+        sha256: None,
+    })
+}
+
+fn resolve_relative_url(base: &str, rel: &str) -> String {
+    if rel.starts_with("http://") || rel.starts_with("https://") {
+        return rel.to_string();
+    }
+    if let Ok(base_url) = reqwest::Url::parse(base) {
+        if let Ok(joined) = base_url.join(rel) {
+            return joined.to_string();
+        }
+    }
+    rel.to_string()
 }
 
 async fn download_with_aria2(opts: DownloadOptions) -> Result<DownloadResult> {
-    if !tool_exists("aria2c") {
-        return Err(PrismError::Unsupported(
-            "Torrent/magnet downloads require `aria2c` installed on PATH (e.g. `winget install aria2.aria2`, `brew install aria2`, or `sudo apt install aria2`).".into(),
-        ));
-    }
+    let aria2_bin = tools::ensure_aria2c().await?;
 
     let target_dir = opts
         .output_path
@@ -221,7 +321,7 @@ async fn download_with_aria2(opts: DownloadOptions) -> Result<DownloadResult> {
     let connections = opts.connections.clamp(1, 16);
 
     let status = tokio::task::spawn_blocking(move || {
-        Command::new("aria2c")
+        Command::new(aria2_bin)
             .args([
                 "--seed-time=0",
                 "--summary-interval=0",
@@ -253,11 +353,7 @@ async fn download_with_aria2(opts: DownloadOptions) -> Result<DownloadResult> {
 }
 
 async fn download_with_ytdlp(opts: DownloadOptions) -> Result<DownloadResult> {
-    if !tool_exists("yt-dlp") {
-        return Err(PrismError::Unsupported(
-            "Streaming media downloads (.m3u8, YouTube, etc.) require `yt-dlp` installed on PATH (e.g. `winget install yt-dlp.yt-dlp`, `brew install yt-dlp`, or `pip install yt-dlp`).".into(),
-        ));
-    }
+    let ytdlp_bin = tools::ensure_ytdlp().await?;
 
     let output_dir = opts
         .output_path
@@ -274,7 +370,7 @@ async fn download_with_ytdlp(opts: DownloadOptions) -> Result<DownloadResult> {
     let connections = opts.connections.clamp(1, 16);
 
     let output = tokio::task::spawn_blocking(move || {
-        Command::new("yt-dlp")
+        Command::new(ytdlp_bin)
             .args([
                 "-N",
                 &connections.to_string(),

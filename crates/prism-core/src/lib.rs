@@ -3,6 +3,7 @@ pub mod download;
 pub mod error;
 pub mod extract;
 pub mod state;
+pub mod tools;
 
 pub use convert::{available_tools, convert_file, is_image_ext, suggested_targets_for, ToolAvailability};
 pub use download::{

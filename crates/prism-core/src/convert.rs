@@ -5,6 +5,7 @@ use std::process::Command;
 use image::ImageFormat;
 
 use crate::error::{PrismError, Result};
+use crate::tools;
 
 #[derive(Debug, Clone, Default)]
 pub struct ToolAvailability {
@@ -17,18 +18,10 @@ pub struct ToolAvailability {
 pub fn available_tools() -> ToolAvailability {
     ToolAvailability {
         image_builtin: true,
-        ffmpeg: cmd_exists("ffmpeg", "-version"),
-        ytdlp: cmd_exists("yt-dlp", "--version"),
-        aria2c: cmd_exists("aria2c", "--version"),
+        ffmpeg: tools::resolve_tool("ffmpeg", "-version").is_some(),
+        ytdlp: tools::resolve_tool("yt-dlp", "--version").is_some(),
+        aria2c: tools::resolve_tool("aria2c", "--version").is_some(),
     }
-}
-
-fn cmd_exists(bin: &str, flag: &str) -> bool {
-    Command::new(bin)
-        .arg(flag)
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
 }
 
 /// Supported built-in pure-Rust image formats (no external tool required).
@@ -117,14 +110,10 @@ pub fn convert_file(input: &Path, target_ext: &str, output: Option<&Path>) -> Re
         return Ok(out_path);
     }
 
-    // Audio / Video / universal media conversion via ffmpeg.
-    if !cmd_exists("ffmpeg", "-version") {
-        return Err(PrismError::Unsupported(
-            "Video/audio conversion (e.g. .mp4 -> .mp3) requires `ffmpeg` installed on PATH (e.g. `winget install Gyan.FFmpeg`, `brew install ffmpeg`, or `sudo apt install ffmpeg`). Image conversions work built-in without ffmpeg!".into(),
-        ));
-    }
+    // Audio / Video / universal media conversion via auto-fetched ffmpeg (zero manual install!).
+    let ffmpeg_bin = tools::ensure_ffmpeg_blocking()?;
 
-    let mut cmd = Command::new("ffmpeg");
+    let mut cmd = Command::new(ffmpeg_bin);
     cmd.args(["-y", "-i", &input.to_string_lossy()]);
 
     match out_ext.as_str() {
