@@ -1,9 +1,14 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod bridge;
 mod config;
 mod manager;
 
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,6 +19,7 @@ use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon as TrayIconImage, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 const LOGO_BYTES: &[u8] = include_bytes!("../assets/prism.png");
+const SINGLE_INSTANCE_ADDR: &str = "127.0.0.1:41921";
 
 // Restrained precision dark palette (Operate mode)
 const BG_APP: Color32 = Color32::from_rgb(11, 15, 23);
@@ -50,15 +56,19 @@ struct TrayHandle {
     open_id: MenuId,
     toggle_id: MenuId,
     quit_id: MenuId,
+    tray_rx: Receiver<TrayIconEvent>,
+    menu_rx: Receiver<MenuEvent>,
 }
 
 struct PrismApp {
     _runtime: tokio::runtime::Runtime,
     manager: DownloadManager,
     bridge_online: Arc<AtomicBool>,
+    show_requested: Arc<AtomicBool>,
     config: AppConfig,
     draft_dir: String,
     url_input: String,
+    ext_feedback: Option<String>,
     view: ViewMode,
     tab: FilterTab,
     logo_tex: Option<TextureHandle>,
@@ -67,11 +77,26 @@ struct PrismApp {
 }
 
 impl PrismApp {
-    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, instance_listener: Option<TcpListener>) -> Self {
         apply_prism_theme(&cc.egui_ctx);
 
         let logo_tex = load_logo_texture(&cc.egui_ctx);
-        let tray = create_system_tray();
+        let tray = create_system_tray(cc.egui_ctx.clone());
+
+        let show_requested = Arc::new(AtomicBool::new(false));
+        if let Some(listener) = instance_listener {
+            let flag = show_requested.clone();
+            let wake_ctx = cc.egui_ctx.clone();
+            std::thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    let mut s = stream;
+                    let mut buf = [0u8; 16];
+                    let _ = s.read(&mut buf);
+                    flag.store(true, Ordering::Relaxed);
+                    wake_ctx.request_repaint();
+                }
+            });
+        }
 
         let config = AppConfig::load();
         let initial_view = if config.setup_complete {
@@ -95,9 +120,11 @@ impl PrismApp {
             _runtime: runtime,
             manager,
             bridge_online,
+            show_requested,
             config,
             draft_dir,
             url_input: String::new(),
+            ext_feedback: None,
             view: initial_view,
             tab: FilterTab::All,
             logo_tex,
@@ -107,7 +134,15 @@ impl PrismApp {
     }
 
     fn handle_tray_and_close(&mut self, ctx: &egui::Context) {
-        if ctx.input(|i| i.viewport().close_requested()) && self.config.minimize_to_tray && !self.quitting {
+        if self.show_requested.swap(false, Ordering::Relaxed) {
+            restore_window(ctx);
+        }
+
+        if ctx.input(|i| i.viewport().close_requested())
+            && self.config.minimize_to_tray
+            && !self.quitting
+            && self.tray.is_some()
+        {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
@@ -116,8 +151,12 @@ impl PrismApp {
             return;
         };
 
-        while let Ok(event) = TrayIconEvent::receiver().try_recv() {
-            let restore = matches!(
+        let mut should_restore = false;
+        let mut clicked_toggle = false;
+        let mut clicked_quit = false;
+
+        while let Ok(event) = tray.tray_rx.try_recv() {
+            if matches!(
                 event,
                 TrayIconEvent::Click {
                     button: MouseButton::Left,
@@ -127,20 +166,14 @@ impl PrismApp {
                     button: MouseButton::Left,
                     ..
                 }
-            );
-            if restore {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            ) {
+                should_restore = true;
             }
         }
 
-        let mut clicked_open = false;
-        let mut clicked_toggle = false;
-        let mut clicked_quit = false;
-
-        while let Ok(event) = MenuEvent::receiver().try_recv() {
+        while let Ok(event) = tray.menu_rx.try_recv() {
             if event.id == tray.open_id {
-                clicked_open = true;
+                should_restore = true;
             } else if event.id == tray.toggle_id {
                 clicked_toggle = true;
             } else if event.id == tray.quit_id {
@@ -148,9 +181,8 @@ impl PrismApp {
             }
         }
 
-        if clicked_open {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        if should_restore {
+            restore_window(ctx);
         }
         if clicked_toggle {
             self.toggle_autopilot();
@@ -467,11 +499,31 @@ impl PrismApp {
         ui.add_space(4.0);
         ui.label(
             RichText::new(
-                "Load the extension/ folder once in chrome://extensions (Developer mode -> Load unpacked). It stays synced with your autopilot settings automatically.",
+                "Browsers require a quick manual Load unpacked step for free extensions. Click below to open the folder and copy its path.",
             )
             .size(12.5)
             .color(TEXT_SECONDARY),
         );
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if ui.button("Open extension folder & copy path").clicked() {
+                if let Some(ext_dir) = config::find_extension_dir() {
+                    ui.ctx().copy_text(ext_dir.to_string_lossy().to_string());
+                    self.manager.open_folder(&ext_dir);
+                    self.ext_feedback = Some(
+                        "Copied path. Open chrome://extensions (or edge://extensions), enable Developer mode, and click Load unpacked.".to_string(),
+                    );
+                } else {
+                    self.ext_feedback = Some(
+                        "Couldn't find the bundled extension/ folder next to Prism.".to_string(),
+                    );
+                }
+            }
+        });
+        if let Some(msg) = &self.ext_feedback {
+            ui.add_space(4.0);
+            ui.label(RichText::new(msg).size(12.0).color(ACCENT));
+        }
         ui.add_space(6.0);
         ui.label(
             RichText::new(if online {
@@ -822,7 +874,13 @@ fn load_window_icon() -> Option<egui::IconData> {
     })
 }
 
-fn create_system_tray() -> Option<TrayHandle> {
+fn restore_window(ctx: &egui::Context) {
+    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+}
+
+fn create_system_tray(ctx: egui::Context) -> Option<TrayHandle> {
     let img = image::load_from_memory(LOGO_BYTES)
         .ok()?
         .resize_exact(32, 32, image::imageops::FilterType::Lanczos3)
@@ -844,6 +902,19 @@ fn create_system_tray() -> Option<TrayHandle> {
     let _ = menu.append(&PredefinedMenuItem::separator());
     let _ = menu.append(&quit_item);
 
+    let (tray_tx, tray_rx) = mpsc::channel();
+    let wake_tray = ctx.clone();
+    TrayIconEvent::set_event_handler(Some(move |event| {
+        let _ = tray_tx.send(event);
+        wake_tray.request_repaint();
+    }));
+
+    let (menu_tx, menu_rx) = mpsc::channel();
+    MenuEvent::set_event_handler(Some(move |event| {
+        let _ = menu_tx.send(event);
+        ctx.request_repaint();
+    }));
+
     let tray = TrayIconBuilder::new()
         .with_tooltip("Prism Downloader — Autopilot")
         .with_icon(icon)
@@ -856,6 +927,8 @@ fn create_system_tray() -> Option<TrayHandle> {
         open_id,
         toggle_id,
         quit_id,
+        tray_rx,
+        menu_rx,
     })
 }
 
@@ -904,6 +977,18 @@ fn main() -> eframe::Result<()> {
         .with_target(false)
         .init();
 
+    // Cross-OS single-instance guard: if Prism is already running, ask it to show its window and exit.
+    let instance_listener = match TcpListener::bind(SINGLE_INSTANCE_ADDR) {
+        Ok(listener) => Some(listener),
+        Err(_) => {
+            if let Ok(mut stream) = TcpStream::connect(SINGLE_INSTANCE_ADDR) {
+                let _ = stream.write_all(b"SHOW\n");
+                return Ok(());
+            }
+            None
+        }
+    };
+
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Prism Downloader")
         .with_inner_size([880.0, 580.0])
@@ -920,6 +1005,6 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "Prism Downloader",
         options,
-        Box::new(|cc| Ok(Box::new(PrismApp::new(cc)))),
+        Box::new(move |cc| Ok(Box::new(PrismApp::new(cc, instance_listener)))),
     )
 }

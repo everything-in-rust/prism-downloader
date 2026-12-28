@@ -100,6 +100,9 @@ impl AppConfig {
                 .join("Programs")
                 .join("Startup");
             let shortcut_path = startup_dir.join("Prism Downloader.url");
+            // Remove any legacy .lnk entry from older installers so Windows never launches 2 instances.
+            let legacy_lnk = startup_dir.join("Prism Downloader.lnk");
+            let _ = fs::remove_file(&legacy_lnk);
             if self.auto_start_on_login {
                 if let Ok(exe) = std::env::current_exe() {
                     let _ = fs::create_dir_all(&startup_dir);
@@ -253,6 +256,32 @@ fn write_linux_desktop_entry(entry_path: &Path, exe: &Path) {
     if fs::write(entry_path, contents).is_ok() {
         let _ = fs::set_permissions(entry_path, fs::Permissions::from_mode(0o755));
     }
+}
+
+pub fn find_extension_dir() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("extension"));
+            // macOS bundle: Prism Downloader.app/Contents/MacOS/../Resources/extension
+            candidates.push(dir.join("../Resources/extension"));
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    if let Some(home) = std::env::var_os("HOME") {
+        candidates.push(
+            PathBuf::from(home)
+                .join(".local")
+                .join("share")
+                .join("prism-downloader")
+                .join("extension"),
+        );
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("extension"));
+    }
+
+    candidates.into_iter().find(|p| p.join("manifest.json").exists())
 }
 
 pub fn default_download_dir() -> PathBuf {
