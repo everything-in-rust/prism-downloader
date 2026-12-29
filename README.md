@@ -13,6 +13,9 @@
   <a href="https://github.com/open-sorcerer-lab/prism-downloader/actions">
     <img src="https://img.shields.io/badge/Build-Win%20%7C%20macOS%20%7C%20Linux-22d3ee?style=flat-square" alt="Cross-platform CI" />
   </a>
+  <a href="https://github.com/open-sorcerer-lab/prism-downloader/releases/latest">
+    <img src="https://img.shields.io/badge/Release-Latest-34d399?style=flat-square" alt="Latest Release" />
+  </a>
   <a href="https://github.com/open-sorcerer-lab/prism-downloader/blob/main/LICENSE">
     <img src="https://img.shields.io/badge/License-MIT-f97316?style=flat-square" alt="MIT License" />
   </a>
@@ -23,17 +26,35 @@
 
 ---
 
+## See It In Action (Working)
+
+Real test downloading **`archlinux-x86_64.iso` (1.24 GB)** straight from `geo.mirror.pkgbuild.com`:
+
+- **1.24 GB downloaded in ~8 minutes — 13× faster than single-stream `curl`**
+- **~27.8 MB RAM** during active multi-stream downloading
+- **Live dynamic work stealing** (purple bars `#9*`–`#12*` split slow tails automatically as fast chunks hit `100%`)
+
+### 95% — 12 Parallel Streams (4 Dynamically Stolen)
+![Prism Downloader downloading Arch Linux ISO at 95% with 12 streams and 4 dynamically stolen chunks](docs/screenshots/prism-work-stealing.png)
+
+### 83% — Work Stealing Kicking In (`#9*` & `#10*`)
+![Prism Downloader at 83% showing dynamically stolen chunks #9* and #10*](docs/screenshots/prism-multistream.png)
+
+### 73% — 8 Balanced Parallel Streams
+![Prism Downloader downloading with 8 balanced parallel streams at 2.32 MB/s](docs/screenshots/prism-8-streams.png)
+
+---
+
 ## Install (No Rust Required!)
 
-Regular users **do not** need to install Rust. Grab a ready-to-run build for your OS:
+Regular users **do not** need to install Rust. Grab the latest installer for **Windows (x64)**, **macOS (Apple Silicon)**, or **Linux (x64)** — along with `SHA256SUMS.txt` — directly from the Releases page:
 
-| Platform | Direct Download | How to install |
-| --- | --- | --- |
-| **Windows (x64)** | [**prism-downloader-windows-x64.zip**](https://github.com/open-sorcerer-lab/prism-downloader/releases/download/v0.2.4/prism-downloader-windows-x64.zip) | Unzip and run `prism-downloader-setup-windows-x64.exe` (or run `prism-app.exe` directly). |
-| **macOS (Apple Silicon)** | [**prism-downloader-macos-arm64.zip**](https://github.com/open-sorcerer-lab/prism-downloader/releases/download/v0.2.4/prism-downloader-macos-arm64.zip) | Unzip, open `prism-downloader-macos-arm64.dmg`, and drag **Prism Downloader** into **Applications**. |
-| **Linux (x64)** | [**prism-downloader-linux-x64.zip**](https://github.com/open-sorcerer-lab/prism-downloader/releases/download/v0.2.4/prism-downloader-linux-x64.zip) | Unzip and run `./install.sh` — installs binaries, icon, app menu entry, and Desktop shortcut. |
+<p align="center">
+  <a href="https://github.com/open-sorcerer-lab/prism-downloader/releases/latest">
+    <img src="https://img.shields.io/badge/Download%20Latest%20Release-Windows%20%7C%20macOS%20%7C%20Linux-22d3ee?style=for-the-badge&logo=github&logoColor=062430" alt="Download Latest Release" />
+  </a>
+</p>
 
-> *All downloads are published on [**Releases**](https://github.com/open-sorcerer-lab/prism-downloader/releases) with `SHA256SUMS.txt` for verification.*  
 > *First run note: Because builds are currently unsigned, Windows SmartScreen or macOS Gatekeeper may warn on first launch (**More info → Run anyway** on Windows, **Right-click → Open** on macOS).*
 
 ### Browser Extension (Chrome / Edge / Brave)
@@ -47,18 +68,14 @@ Prism's built-in **2-step Setup Wizard** walks anyone through this in 30 seconds
 
 ## Why Prism Downloader?
 
-- **Dynamic Work Stealing (NEW!):** When a fast connection finishes its chunk early, Prism **dynamically splits the slowest remaining chunk in half** and jumps in to help—keeping every single stream maxed out to the very last byte!
-- **Zero Manual Prerequisites (NEW!):** No terminal commands or separate installs required!
+- **Dynamic Work Stealing:** When a fast connection finishes its chunk early, Prism **dynamically splits the slowest remaining chunk in half** and jumps in to help—keeping every single stream maxed out to the very last byte.
+- **Zero Manual Prerequisites:** No terminal commands or separate installs required!
   - **Built-in pure Rust:** direct downloads with dynamic work stealing, parallel **`.m3u8` (HLS)** streams, **`.zip` / `.7z` / `.tar` / `.tar.gz` / `.tar.zst` / `.tar.xz` / `.tar.bz2` / `.gz` / `.zst` / `.xz` / `.bz2`** extraction, and **image conversion** (`.png`, `.jpg`, `.webp`, `.gif`, `.bmp`, `.ico`, `.tiff`).
-  - **Auto-fetched on first use:** `ffmpeg` (video/audio conversion like `.mp4 → .mp3`), `yt-dlp` (YouTube/Vimeo/TikTok), and `aria2c` (Windows torrents/magnet) download silently into Prism's app-data `bin/` folder the first time you use them—while keeping the installer tiny!
-- **Downloads Literally Anything:**
-  - **Direct HTTP/HTTPS** of any file type (`.mp4`, `.mp3`, `.html`, `.pdf`, `.zip`, `.iso`, anything—even without `Content-Length` or `Range` headers!).
-  - **HLS Streams (`.m3u8`)** natively in parallel pure Rust.
-  - **Video Pages** (YouTube, Vimeo, Twitch, TikTok, `.mpd`) via auto-fetched `yt-dlp`.
-  - **Torrents & Magnet Links** (`magnet:?`, `.torrent`) via auto-fetched `aria2c`.
-- **Zero-Merge Positioned Writes:** Preallocates one `.part` file and writes chunks directly to their final byte offsets—zero slow post-download part merging!
-- **Instant Browser Takeover + Live ETA:** Stops Chrome's duplicate download, brings Prism straight to the front, and shows live **MB/s, ETA, stream count, and stolen chunk count**—both in the desktop app and in the extension popup.
-- **True Cross-OS Autopilot:** One-time setup, native **system tray** background mode, Desktop shortcut & login autostart across **Windows, macOS, and Linux**.
+  - **Auto-fetched on first use (with user consent dialog, no CMD window):** `ffmpeg` (video/audio conversion & `yt-dlp` muxing), `yt-dlp` (YouTube/Vimeo/TikTok, preferring H.264/AAC MP4 for smooth playback), and `aria2c` (torrents/magnet on Windows).
+- **Downloads Literally Anything:** Direct HTTP/HTTPS of any file type (including `POST` form downloads and browser session-cookie handoffs), HLS `.m3u8` streams, video pages, and torrents/magnet links.
+- **Zero-Merge Positioned Writes:** Preallocates one `.part` file and writes chunks directly to their final byte offsets—no slow post-download part merging.
+- **Instant Browser Takeover + Live Chunk Map:** Stops Chrome's duplicate download, brings Prism straight to the front, and shows live **MB/s, ETA, unified chunk map, and per-chunk progress bars**—both in the desktop app and in the extension popup.
+- **True Cross-OS Autopilot & Low Resource Use:** One-time setup, native **system tray** background mode, close confirmation while downloads are active, Desktop shortcut, login autostart, and optimized UI repainting across **Windows, macOS, and Linux**.
 - **Crash-Safe Resume & SHA-256 Verification:** Atomic `.prism.json` state files + optional integrity verification.
 
 ---
@@ -74,10 +91,10 @@ prism download https://example.com/archive.tar.zst --extract
 # Download a video and convert straight to MP3
 prism download https://example.com/video.mp4 --convert-to mp3
 
-# Extract an archive (.zip, .tar.gz, .tar.zst, .7z, .rar, ...)
+# Extract an archive (.zip, .7z, .tar.gz, .tar.zst, .tar.xz, .tar.bz2, ...)
 prism extract ./archive.tar.gz -o ./out
 
-# Convert images (built-in) or audio/video (via ffmpeg)
+# Convert images (built-in) or audio/video (via auto-fetched ffmpeg)
 prism convert ./photo.png --to webp
 prism convert ./movie.mp4 --to mp3
 ```
@@ -86,11 +103,12 @@ prism convert ./movie.mp4 --to mp3
 
 ## Roadmap
 - [x] `prism-core`: async segmented downloader with **dynamic work stealing** + crash-safe resume
-- [x] Multi-format extraction (`.zip` parallel, `.tar`, `.tar.gz`, `.tar.zst`, `.gz`, `.zst`, plus `.7z`/`.rar`/`.tar.xz`/`.tar.bz2`)
-- [x] Any-format downloads (direct HTTP/HTTPS of any type, streaming via `yt-dlp`, torrents via `aria2c`)
-- [x] Built-in pure-Rust image conversion + audio/video conversion via `ffmpeg`
-- [x] `prism-app`: native GPU-accelerated GUI (`egui`), system tray autopilot, single-instance guard, live ETA & speed, auto-popup on browser handoff, 2-step Setup Wizard
-- [x] `extension/`: Manifest V3 browser extension with instant Chrome takeover, live speed/ETA popup, and context menu for links/video/audio/images
+- [x] Browser session-cookie forwarding, `POST` form download replay, and HTML challenge guard
+- [x] Pure-Rust multi-format extraction (`.zip`, `.7z`, `.tar`, `.tar.gz`, `.tar.zst`, `.tar.xz`, `.tar.bz2`, `.gz`, `.zst`, `.xz`, `.bz2`)
+- [x] Any-format downloads (direct HTTP/HTTPS, native parallel `.m3u8` HLS, `yt-dlp` with H.264/AAC MP4 preference, `aria2c` torrents)
+- [x] Built-in pure-Rust image conversion + audio/video conversion via auto-fetched `ffmpeg`
+- [x] `prism-app`: native GPU-accelerated GUI (`egui`), live chunk map & per-chunk bars, system tray autopilot, close confirmation when active, low-CPU repainting, single-instance guard, 2-step Setup Wizard
+- [x] `extension/`: Manifest V3 browser extension with instant Chrome takeover and live speed/ETA/chunk popup
 - [x] Cross-OS installers via GitHub Actions (Windows `.exe`, macOS `.dmg`, Linux `install.sh`)
 - [ ] In-app pause/resume button per active download row
 - [ ] Bandwidth speed limiter & scheduled download queues
