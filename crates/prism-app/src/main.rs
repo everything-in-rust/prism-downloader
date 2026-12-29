@@ -1292,7 +1292,7 @@ fn render_download_row(ui: &mut egui::Ui, manager: &DownloadManager, item: &Down
                     } else {
                         ACCENT
                     })
-                    .animate(true);
+                    .animate(false);
                 ui.add(bar);
 
                 if item.segments.is_empty()
@@ -1436,7 +1436,7 @@ fn render_download_row(ui: &mut egui::Ui, manager: &DownloadManager, item: &Down
                                         } else {
                                             ACCENT
                                         })
-                                        .animate(true);
+                                        .animate(false);
                                     ui.add(seg_bar);
                                     let seg_text = if seg.total > 0 {
                                         format!("{}%", (seg_frac * 100.0).round() as u32)
