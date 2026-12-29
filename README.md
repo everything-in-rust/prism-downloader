@@ -29,9 +29,9 @@ Regular users **do not** need to install Rust. Grab a ready-to-run build for you
 
 | Platform | Direct Download | How to install |
 | --- | --- | --- |
-| **Windows (x64)** | [**prism-downloader-windows-x64.zip**](https://github.com/open-sorcerer-lab/prism-downloader/releases/download/v0.2.2/prism-downloader-windows-x64.zip) | Unzip and run `prism-downloader-setup-windows-x64.exe` (or run `prism-app.exe` directly). |
-| **macOS (Apple Silicon)** | [**prism-downloader-macos-arm64.zip**](https://github.com/open-sorcerer-lab/prism-downloader/releases/download/v0.2.2/prism-downloader-macos-arm64.zip) | Unzip, open `prism-downloader-macos-arm64.dmg`, and drag **Prism Downloader** into **Applications**. |
-| **Linux (x64)** | [**prism-downloader-linux-x64.zip**](https://github.com/open-sorcerer-lab/prism-downloader/releases/download/v0.2.2/prism-downloader-linux-x64.zip) | Unzip and run `./install.sh` — installs binaries, icon, app menu entry, and Desktop shortcut. |
+| **Windows (x64)** | [**prism-downloader-windows-x64.zip**](https://github.com/open-sorcerer-lab/prism-downloader/releases/download/v0.2.3/prism-downloader-windows-x64.zip) | Unzip and run `prism-downloader-setup-windows-x64.exe` (or run `prism-app.exe` directly). |
+| **macOS (Apple Silicon)** | [**prism-downloader-macos-arm64.zip**](https://github.com/open-sorcerer-lab/prism-downloader/releases/download/v0.2.3/prism-downloader-macos-arm64.zip) | Unzip, open `prism-downloader-macos-arm64.dmg`, and drag **Prism Downloader** into **Applications**. |
+| **Linux (x64)** | [**prism-downloader-linux-x64.zip**](https://github.com/open-sorcerer-lab/prism-downloader/releases/download/v0.2.3/prism-downloader-linux-x64.zip) | Unzip and run `./install.sh` — installs binaries, icon, app menu entry, and Desktop shortcut. |
 
 > *All downloads are published on [**Releases**](https://github.com/open-sorcerer-lab/prism-downloader/releases) with `SHA256SUMS.txt` for verification.*  
 > *First run note: Because builds are currently unsigned, Windows SmartScreen or macOS Gatekeeper may warn on first launch (**More info → Run anyway** on Windows, **Right-click → Open** on macOS).*

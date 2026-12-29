@@ -777,6 +777,20 @@ async fn download_with_ytdlp(opts: DownloadOptions) -> Result<DownloadResult> {
             args.push(dir.to_string_lossy().to_string());
             args.push("--merge-output-format".into());
             args.push("mp4".into());
+            // Prefer H.264 video + AAC audio when merging to MP4 so the result plays
+            // with sound in Windows Media Player, Movies & TV, browsers and phones.
+            // yt-dlp's "best" default is VP9/AV1 + Opus, which many MP4 players
+            // cannot decode (especially Opus audio inside an .mp4 container).
+            args.push("-f".into());
+            args.push(
+                concat!(
+                    "bv*[ext=mp4][vcodec^=avc1]+ba[ext=m4a]/",
+                    "b[ext=mp4][vcodec^=avc1]/",
+                    "bv*[ext=mp4]+ba[ext=m4a]/",
+                    "b[ext=mp4]/bv*+ba/b"
+                )
+                .into(),
+            );
         } else {
             // No ffmpeg available: ask for a single pre-merged stream instead of separate
             // video+audio files that yt-dlp cannot combine.
