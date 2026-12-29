@@ -17,6 +17,10 @@ struct ApiAddRequest {
     filename: Option<String>,
     referrer: Option<String>,
     cookies: Option<String>,
+    /// "GET" (default) or "POST" when the extension captured a browser form submission.
+    method: Option<String>,
+    body: Option<String>,
+    content_type: Option<String>,
     strict: Option<bool>,
     connections: Option<usize>,
     auto_extract: Option<bool>,
@@ -164,7 +168,7 @@ async fn handle_connection(
             let json = serde_json::json!({
                 "ok": true,
                 "app": "prism-downloader",
-                "version": "0.2.0",
+                "version": env!("CARGO_PKG_VERSION"),
                 "autopilot_enabled": cfg.autopilot_enabled,
                 "connections": cfg.connections,
                 "auto_extract_zip": cfg.auto_extract_zip,
@@ -188,17 +192,54 @@ async fn handle_connection(
                     || req.url.starts_with("https://")
                     || req.url.to_ascii_lowercase().starts_with("magnet:?") =>
             {
+                let method = req
+                    .method
+                    .as_deref()
+                    .unwrap_or("GET")
+                    .trim()
+                    .to_ascii_uppercase();
+                if method != "GET" && method != "POST" {
+                    send_json(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        r#"{"error":"unsupported HTTP method"}"#,
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                if method == "POST" && req.body.as_deref().map(str::len).unwrap_or(0) > 2 * 1024 * 1024
+                {
+                    send_json(
+                        &mut stream,
+                        413,
+                        "Payload Too Large",
+                        r#"{"error":"form body too large to replay"}"#,
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                let post_body = if method == "POST" {
+                    Some(req.body.clone().unwrap_or_default())
+                } else {
+                    None
+                };
+                let content_type = req.content_type.clone();
+
                 // Probe before taking over the browser download. If the link only resolves to an
-                // HTML challenge/login page (or needs a POST form/session), decline it so the
-                // extension resumes Chrome instead of Prism saving a tiny HTML file.
+                // HTML challenge/login page, decline it so the extension resumes Chrome instead of
+                // Prism saving a tiny HTML file. POST handoffs replay the captured form body.
                 let probe = tokio::time::timeout(
-                    std::time::Duration::from_secs(12),
-                    prism_core::inspect_download(
+                    std::time::Duration::from_secs(30),
+                    prism_core::inspect_download_with_request(
                         &req.url,
                         req.referrer.as_deref(),
                         req.cookies.as_deref(),
                         req.filename.as_deref(),
                         req.strict.unwrap_or(false),
+                        &method,
+                        post_body.as_deref(),
+                        content_type.as_deref(),
                     ),
                 )
                 .await;
@@ -238,6 +279,9 @@ async fn handle_connection(
                     filename,
                     referrer: req.referrer,
                     cookies: req.cookies,
+                    http_method: Some(method),
+                    body: post_body,
+                    content_type,
                     connections: req.connections,
                     auto_extract: req.auto_extract,
                 });

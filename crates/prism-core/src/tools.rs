@@ -133,6 +133,14 @@ pub fn ensure_ffmpeg_blocking() -> Result<PathBuf> {
 }
 
 pub async fn ensure_ffmpeg() -> Result<PathBuf> {
+    ensure_ffmpeg_with_progress(None).await
+}
+
+/// Same as [`ensure_ffmpeg`], optionally reporting download progress while the one-time
+/// standalone ffmpeg build is fetched on first use.
+pub async fn ensure_ffmpeg_with_progress(
+    progress: Option<crate::download::ProgressCallback>,
+) -> Result<PathBuf> {
     if let Some(path) = resolve_tool("ffmpeg", "-version") {
         return Ok(path);
     }
@@ -161,7 +169,7 @@ pub async fn ensure_ffmpeg() -> Result<PathBuf> {
     let extract_dir = bin_dir.join("_ffmpeg_extract");
 
     info!("Auto-fetching ffmpeg helper into {}", bin_dir.display());
-    download_to_file(url, &archive_path, None).await?;
+    download_to_file(url, &archive_path, progress).await?;
     let _ = fs::remove_dir_all(&extract_dir);
     extract_archive(&archive_path, &extract_dir)?;
 
@@ -175,6 +183,19 @@ pub async fn ensure_ffmpeg() -> Result<PathBuf> {
         Ok::<(), io::Error>(())
     })?;
     make_executable(&target);
+
+    // Also keep ffprobe next to ffmpeg when present; yt-dlp uses it for media inspection.
+    if let Some(found_probe) = find_file_recursive(&extract_dir, &exe_name("ffprobe")) {
+        let probe_target = bin_dir.join(exe_name("ffprobe"));
+        if probe_target.exists() {
+            let _ = fs::remove_file(&probe_target);
+        }
+        let _ = fs::rename(&found_probe, &probe_target).or_else(|_| {
+            fs::copy(&found_probe, &probe_target)?;
+            Ok::<(), io::Error>(())
+        });
+        make_executable(&probe_target);
+    }
 
     let _ = fs::remove_file(&archive_path);
     let _ = fs::remove_dir_all(&extract_dir);

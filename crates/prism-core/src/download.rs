@@ -33,6 +33,8 @@ pub struct SegmentProgress {
     pub downloaded: u64,
     pub total: u64,
     pub stolen: bool,
+    /// Optional human-readable stream label (e.g. "video 137", "audio 140", "stream 1").
+    pub label: Option<String>,
 }
 
 /// Callback reporting the live state of every download chunk.
@@ -49,9 +51,36 @@ pub struct DownloadOptions {
     pub referrer: Option<String>,
     /// Cookie header forwarded by the browser extension for session-protected downloads.
     pub cookies: Option<String>,
+    /// HTTP method used for browser handoffs (GET by default, POST for form-based downloads).
+    pub method: String,
+    /// Request body when `method` is POST.
+    pub body: Option<String>,
+    /// Content-Type header for POST request bodies.
+    pub content_type: Option<String>,
     pub allow_helper_install: bool,
     pub progress: Option<ProgressCallback>,
     pub segments_progress: Option<SegmentsCallback>,
+}
+
+fn is_post_method(method: &str) -> bool {
+    method.eq_ignore_ascii_case("POST")
+}
+
+fn with_request_spec(
+    mut builder: reqwest::RequestBuilder,
+    method: &str,
+    body: Option<&str>,
+    content_type: Option<&str>,
+) -> reqwest::RequestBuilder {
+    if is_post_method(method) {
+        if let Some(ct) = content_type.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Ok(val) = reqwest::header::HeaderValue::from_str(ct) {
+                builder = builder.header(CONTENT_TYPE, val);
+            }
+        }
+        builder = builder.body(body.unwrap_or("").to_string());
+    }
+    builder
 }
 
 impl std::fmt::Debug for DownloadOptions {
@@ -65,6 +94,9 @@ impl std::fmt::Debug for DownloadOptions {
             .field("expected_sha256", &self.expected_sha256)
             .field("referrer", &self.referrer)
             .field("cookies", &self.cookies.as_ref().map(|_| "<redacted>"))
+            .field("method", &self.method)
+            .field("body", &self.body.as_ref().map(|_| "<redacted>"))
+            .field("content_type", &self.content_type)
             .field("allow_helper_install", &self.allow_helper_install)
             .field("progress", &self.progress.as_ref().map(|_| "<callback>"))
             .field(
@@ -86,6 +118,9 @@ impl DownloadOptions {
             expected_sha256: None,
             referrer: None,
             cookies: None,
+            method: "GET".to_string(),
+            body: None,
+            content_type: None,
             allow_helper_install: true,
             progress: None,
             segments_progress: None,
@@ -178,7 +213,7 @@ pub async fn download_file(opts: DownloadOptions) -> Result<DownloadResult> {
 
     let client = build_client(&opts)?;
 
-    let meta = probe_remote(&client, trimmed).await?;
+    let meta = probe_remote(&client, trimmed, &opts).await?;
     let effective_url = meta.final_url.clone();
     let output_path = resolve_output_path(&effective_url, opts.output_path.as_deref(), &meta);
 
@@ -270,12 +305,41 @@ pub async fn inspect_download(
     filename_hint: Option<&str>,
     strict: bool,
 ) -> Result<ProbeInfo> {
+    inspect_download_with_request(
+        url,
+        referrer,
+        cookies,
+        filename_hint,
+        strict,
+        "GET",
+        None,
+        None,
+    )
+    .await
+}
+
+/// Same pre-flight check as [`inspect_download`], but can replay a POST form submission
+/// captured from the browser (for download buttons that submit a form instead of linking
+/// directly to a file).
+#[allow(clippy::too_many_arguments)]
+pub async fn inspect_download_with_request(
+    url: &str,
+    referrer: Option<&str>,
+    cookies: Option<&str>,
+    filename_hint: Option<&str>,
+    strict: bool,
+    method: &str,
+    body: Option<&str>,
+    content_type: Option<&str>,
+) -> Result<ProbeInfo> {
     let trimmed = url.trim();
     if trimmed.is_empty() {
         return Err(PrismError::InvalidConfig("URL is empty".into()));
     }
 
-    if is_torrent_source(trimmed) || is_hls_manifest(trimmed) || is_streaming_source(trimmed) {
+    if !is_post_method(method)
+        && (is_torrent_source(trimmed) || is_hls_manifest(trimmed) || is_streaming_source(trimmed))
+    {
         return Ok(ProbeInfo {
             downloadable: true,
             reason: None,
@@ -291,8 +355,11 @@ pub async fn inspect_download(
     let mut opts = DownloadOptions::new(trimmed);
     opts.referrer = referrer.map(str::to_string);
     opts.cookies = cookies.map(str::to_string);
+    opts.method = method.trim().to_ascii_uppercase();
+    opts.body = body.map(str::to_string);
+    opts.content_type = content_type.map(str::to_string);
     let client = build_client(&opts)?;
-    let meta = probe_remote(&client, trimmed).await?;
+    let meta = probe_remote(&client, trimmed, &opts).await?;
 
     let raw_name = meta
         .suggested_filename
@@ -428,16 +495,89 @@ async fn download_hls_native(opts: DownloadOptions) -> Result<DownloadResult> {
 
     let total_segs = segments.len();
     let concurrency = opts.connections.clamp(1, 16);
-    let semaphore = Arc::new(tokio::sync::Semaphore::new(concurrency));
+    let lane_count = concurrency.min(total_segs).max(1);
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(lane_count));
+    let lane_ids = Arc::new(Mutex::new(
+        (0..lane_count).collect::<std::collections::VecDeque<usize>>(),
+    ));
+    let lane_state = Arc::new(Mutex::new(
+        (0..lane_count)
+            .map(|i| SegmentProgress {
+                id: i,
+                start: 0,
+                end: 0,
+                downloaded: 0,
+                total: 0,
+                stolen: false,
+                label: Some(format!("stream {}", i + 1)),
+            })
+            .collect::<Vec<_>>(),
+    ));
+    if let Some(cb) = &opts.segments_progress {
+        cb(lane_state.lock().await.clone());
+    }
     let mut join_set = JoinSet::new();
 
     for (idx, seg_url) in segments.into_iter().enumerate() {
         let c = client.clone();
         let sem = semaphore.clone();
+        let lane_ids = lane_ids.clone();
+        let lane_state = lane_state.clone();
+        let seg_cb = opts.segments_progress.clone();
         join_set.spawn(async move {
-            let _permit = sem.acquire().await.map_err(|e| PrismError::Io(io::Error::new(io::ErrorKind::Other, e)))?;
-            let bytes = c.get(&seg_url).send().await?.bytes().await?;
-            Ok::<(usize, Vec<u8>), PrismError>((idx, bytes.to_vec()))
+            let _permit = sem
+                .acquire()
+                .await
+                .map_err(|e| PrismError::Io(io::Error::new(io::ErrorKind::Other, e)))?;
+            let lane_id = lane_ids.lock().await.pop_front().unwrap_or(0);
+            {
+                let mut lanes = lane_state.lock().await;
+                if let Some(lane) = lanes.get_mut(lane_id) {
+                    lane.downloaded = 0;
+                    lane.total = 0;
+                }
+                if let Some(cb) = &seg_cb {
+                    cb(lanes.clone());
+                }
+            }
+            let resp = c.get(&seg_url).send().await?;
+            if !resp.status().is_success() {
+                return Err(PrismError::UnexpectedStatus {
+                    status: resp.status().as_u16(),
+                    url: seg_url.clone(),
+                });
+            }
+            let content_len = resp
+                .headers()
+                .get(CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok());
+            let mut stream = resp.bytes_stream();
+            let mut data = Vec::new();
+            while let Some(chunk_res) = stream.next().await {
+                let chunk = chunk_res.map_err(PrismError::Http)?;
+                data.extend_from_slice(&chunk);
+                let mut lanes = lane_state.lock().await;
+                if let Some(lane) = lanes.get_mut(lane_id) {
+                    lane.downloaded = data.len() as u64;
+                    lane.total = content_len.unwrap_or(0);
+                }
+                if let Some(cb) = &seg_cb {
+                    cb(lanes.clone());
+                }
+            }
+            {
+                let mut lanes = lane_state.lock().await;
+                if let Some(lane) = lanes.get_mut(lane_id) {
+                    lane.downloaded = data.len() as u64;
+                    lane.total = data.len() as u64;
+                }
+                if let Some(cb) = &seg_cb {
+                    cb(lanes.clone());
+                }
+            }
+            lane_ids.lock().await.push_back(lane_id);
+            Ok::<(usize, Vec<u8>), PrismError>((idx, data))
         });
     }
 
@@ -465,7 +605,7 @@ async fn download_hls_native(opts: DownloadOptions) -> Result<DownloadResult> {
     Ok(DownloadResult {
         output_path,
         bytes_written: done_bytes,
-        used_segments: concurrency,
+        used_segments: lane_count,
         stolen_segments: 0,
         sha256: None,
     })
@@ -538,6 +678,32 @@ async fn download_with_aria2(opts: DownloadOptions) -> Result<DownloadResult> {
     })
 }
 
+/// Returns a `--js-runtimes` argument value when yt-dlp supports it and a JavaScript
+/// runtime (deno or node) is available. Recent yt-dlp builds use a JS runtime for full
+/// YouTube format extraction; enabling an already-installed runtime avoids missing formats.
+fn ytdlp_js_runtime_arg(ytdlp_bin: &std::path::Path) -> Option<String> {
+    let supports = {
+        let mut cmd = Command::new(ytdlp_bin);
+        cmd.arg("--help");
+        tools::hide_console(&mut cmd);
+        cmd.output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).contains("--js-runtimes"))
+            .unwrap_or(false)
+    };
+    if !supports {
+        return None;
+    }
+    for name in ["deno", "node"] {
+        if let Some(path) = tools::resolve_tool(name, "--version") {
+            if path.is_absolute() {
+                return Some(format!("{name}:{}", path.display()));
+            }
+            return Some(name.to_string());
+        }
+    }
+    None
+}
+
 async fn download_with_ytdlp(opts: DownloadOptions) -> Result<DownloadResult> {
     if !opts.allow_helper_install && tools::resolve_tool("yt-dlp", "--version").is_none() {
         return Err(PrismError::HelperRequired {
@@ -546,6 +712,30 @@ async fn download_with_ytdlp(opts: DownloadOptions) -> Result<DownloadResult> {
         });
     }
     let ytdlp_bin = tools::ensure_ytdlp(opts.progress.clone()).await?;
+
+    // yt-dlp downloads best video + audio separately and merges them with ffmpeg. Fetch the
+    // one-time standalone ffmpeg helper automatically so merging works instead of leaving
+    // separate .fNNN files behind or failing with "ffmpeg is not installed".
+    let ffmpeg_location = match tools::ensure_ffmpeg_with_progress(opts.progress.clone()).await {
+        Ok(ffmpeg_bin) => {
+            // Only pass --ffmpeg-location for a concrete path; when ffmpeg is just a bare
+            // command name found on PATH, let yt-dlp discover it from PATH itself.
+            if ffmpeg_bin.is_absolute() {
+                let dir = ffmpeg_bin
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(PathBuf::from);
+                Some(dir.unwrap_or(ffmpeg_bin))
+            } else {
+                None
+            }
+        }
+        Err(err) => {
+            warn!(error = %err, "ffmpeg helper unavailable; yt-dlp will use a single combined format");
+            None
+        }
+    };
+    let js_runtime = ytdlp_js_runtime_arg(&ytdlp_bin);
 
     let output_dir = opts
         .output_path
@@ -561,28 +751,52 @@ async fn download_with_ytdlp(opts: DownloadOptions) -> Result<DownloadResult> {
     let template_str = template.to_string_lossy().to_string();
     let connections = opts.connections.clamp(1, 16);
     let progress_cb = opts.progress.clone();
+    let seg_progress = opts.segments_progress.clone();
 
-    let (status, last_path, stderr_tail) = tokio::task::spawn_blocking(move || {
+    let (status, last_path, stderr_tail, stream_count) = tokio::task::spawn_blocking(move || {
         use std::io::{BufRead, BufReader};
         use std::process::Stdio;
 
+        let mut args: Vec<String> = Vec::new();
+        args.push("-N".into());
+        args.push(connections.to_string());
+        args.push("--newline".into());
+        // `--print` implies quiet, which hides progress unless we explicitly ask for it.
+        args.push("--progress".into());
+        args.push("--progress-template".into());
+        args.push(
+            concat!(
+                "PRISM:%(progress.downloaded_bytes)s/%(progress.total_bytes)s/",
+                "%(progress.total_bytes_estimate)s/%(info.format_id)s/",
+                "%(info.vcodec)s/%(info.acodec)s/%(info.height)s"
+            )
+            .into(),
+        );
+        if let Some(dir) = &ffmpeg_location {
+            args.push("--ffmpeg-location".into());
+            args.push(dir.to_string_lossy().to_string());
+            args.push("--merge-output-format".into());
+            args.push("mp4".into());
+        } else {
+            // No ffmpeg available: ask for a single pre-merged stream instead of separate
+            // video+audio files that yt-dlp cannot combine.
+            args.push("-f".into());
+            args.push("b[ext=mp4]/b".into());
+        }
+        if let Some(runtime) = &js_runtime {
+            args.push("--js-runtimes".into());
+            args.push(runtime.clone());
+        }
+        args.push("-o".into());
+        args.push(template_str);
+        args.push("--print".into());
+        args.push("after_move:filepath".into());
+        args.push(url);
+
         let mut cmd = Command::new(ytdlp_bin);
-        cmd.args([
-            "-N",
-            &connections.to_string(),
-            "--merge-output-format",
-            "mp4",
-            "--newline",
-            "--progress-template",
-            "PRISM:%(progress.downloaded_bytes)s/%(progress.total_bytes)s/%(progress.total_bytes_estimate)s",
-            "-o",
-            &template_str,
-            "--print",
-            "after_move:filepath",
-            &url,
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        cmd.args(&args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         tools::hide_console(&mut cmd);
 
         let mut child = cmd.spawn()?;
@@ -602,19 +816,87 @@ async fn download_with_ytdlp(opts: DownloadOptions) -> Result<DownloadResult> {
             lines.join(" | ")
         });
 
+        struct TrackedStream {
+            key: String,
+            label: String,
+            downloaded: u64,
+            total: Option<u64>,
+        }
+
+        let mut streams: Vec<TrackedStream> = Vec::new();
         let mut last_path: Option<PathBuf> = None;
         if let Some(out) = stdout {
             for line in BufReader::new(out).lines().flatten() {
                 let trimmed = line.trim();
                 if let Some(rest) = trimmed.strip_prefix("PRISM:") {
-                    let mut parts = rest.split('/');
-                    let done = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-                    let total = parts
-                        .next()
-                        .and_then(|s| s.parse::<u64>().ok())
-                        .or_else(|| parts.next().and_then(|s| s.parse::<u64>().ok()));
+                    let fields: Vec<&str> = rest.split('/').collect();
+                    let parse_num = |idx: usize| -> Option<u64> {
+                        fields
+                            .get(idx)
+                            .map(|s| s.trim())
+                            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("NA"))
+                            .and_then(|s| s.parse::<u64>().ok())
+                    };
+                    let done = parse_num(0).unwrap_or(0);
+                    let total = parse_num(1).or_else(|| parse_num(2));
+                    let format_id = fields.get(3).map(|s| s.trim()).unwrap_or("NA");
+                    let vcodec = fields.get(4).map(|s| s.trim()).unwrap_or("NA");
+                    let acodec = fields.get(5).map(|s| s.trim()).unwrap_or("NA");
+                    let height = fields.get(6).map(|s| s.trim()).unwrap_or("NA");
+                    let has_video = !matches!(vcodec, "" | "NA" | "none" | "None");
+                    let has_audio = !matches!(acodec, "" | "NA" | "none" | "None");
+                    let mut label = if has_video && !has_audio {
+                        format!("video {format_id}")
+                    } else if has_audio && !has_video {
+                        format!("audio {format_id}")
+                    } else {
+                        format!("stream {format_id}")
+                    };
+                    if has_video && !matches!(height, "" | "NA") {
+                        label.push_str(&format!(" ({height}p)"));
+                    }
+
+                    let key = if format_id.is_empty() || format_id == "NA" {
+                        label.clone()
+                    } else {
+                        format_id.to_string()
+                    };
+                    if let Some(existing) = streams.iter_mut().find(|s| s.key == key) {
+                        existing.downloaded = done;
+                        existing.total = total.or(existing.total);
+                    } else {
+                        streams.push(TrackedStream {
+                            key,
+                            label,
+                            downloaded: done,
+                            total,
+                        });
+                    }
+
+                    // Emit one live lane per downloaded format (e.g. video + audio) so the UI
+                    // shows multi-stream progress instead of a single anonymous bar.
+                    let mut segs = Vec::with_capacity(streams.len());
+                    let mut offset = 0u64;
+                    for (i, st) in streams.iter().enumerate() {
+                        let span = st.total.unwrap_or(st.downloaded).max(1);
+                        segs.push(SegmentProgress {
+                            id: i,
+                            start: offset,
+                            end: offset.saturating_add(span).saturating_sub(1),
+                            downloaded: st.downloaded,
+                            total: st.total.unwrap_or(0),
+                            stolen: false,
+                            label: Some(st.label.clone()),
+                        });
+                        offset = offset.saturating_add(span);
+                    }
+                    // yt-dlp fetches formats one after another (video then audio); the main bar
+                    // follows the current phase while the per-stream lanes keep the full picture.
                     if let Some(cb) = &progress_cb {
-                        cb(done, total);
+                        cb(done, total.filter(|t| *t > 0));
+                    }
+                    if let Some(cb) = &seg_progress {
+                        cb(segs);
                     }
                 } else if !trimmed.is_empty() {
                     let p = PathBuf::from(trimmed);
@@ -627,7 +909,7 @@ async fn download_with_ytdlp(opts: DownloadOptions) -> Result<DownloadResult> {
 
         let status = child.wait()?;
         let stderr_tail = err_handle.join().unwrap_or_default();
-        Ok::<_, io::Error>((status, last_path, stderr_tail))
+        Ok::<_, io::Error>((status, last_path, stderr_tail, streams.len().max(1)))
     })
     .await
     .map_err(|e| io::Error::new(io::ErrorKind::Other, e))??;
@@ -649,13 +931,17 @@ async fn download_with_ytdlp(opts: DownloadOptions) -> Result<DownloadResult> {
     Ok(DownloadResult {
         output_path: final_path,
         bytes_written,
-        used_segments: connections,
+        used_segments: stream_count,
         stolen_segments: 0,
         sha256: None,
     })
 }
 
-async fn probe_remote(client: &Client, url: &str) -> Result<RemoteMeta> {
+async fn probe_remote(client: &Client, url: &str, opts: &DownloadOptions) -> Result<RemoteMeta> {
+    if is_post_method(&opts.method) {
+        return probe_remote_post(client, url, opts).await;
+    }
+
     // First try HEAD. Only skip the 1-byte Range GET probe if HEAD explicitly confirms
     // both exact byte size AND `Accept-Ranges: bytes` AND it is not an HTML page.
     if let Ok(r) = client.head(url).send().await {
@@ -777,6 +1063,77 @@ async fn probe_remote(client: &Client, url: &str) -> Result<RemoteMeta> {
         final_url,
         total_size,
         supports_ranges,
+        etag,
+        suggested_filename,
+        content_type,
+        is_html,
+        html_error_reason,
+    })
+}
+
+async fn probe_remote_post(client: &Client, url: &str, opts: &DownloadOptions) -> Result<RemoteMeta> {
+    let builder = client
+        .post(url)
+        .header(ACCEPT_ENCODING, "identity");
+    let mut r = with_request_spec(
+        builder,
+        &opts.method,
+        opts.body.as_deref(),
+        opts.content_type.as_deref(),
+    )
+    .send()
+    .await?;
+
+    if !r.status().is_success() {
+        return Err(PrismError::UnexpectedStatus {
+            status: r.status().as_u16(),
+            url: url.to_string(),
+        });
+    }
+
+    let final_url = r.url().to_string();
+    let headers = r.headers().clone();
+    let header_str = |name: reqwest::header::HeaderName| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+    };
+    let content_type = header_str(CONTENT_TYPE);
+    let total_size = header_str(CONTENT_LENGTH).and_then(|s| s.parse::<u64>().ok());
+    let suggested_filename =
+        header_str(CONTENT_DISPOSITION).and_then(|v| parse_content_disposition_filename(&v));
+    let etag = header_str(ETAG);
+
+    let mut is_html = is_html_content_type(content_type.as_deref());
+    let mut html_error_reason = None;
+    let should_sniff = is_html
+        || content_type.is_none()
+        || total_size.map(|n| n <= 2 * 1024 * 1024).unwrap_or(true);
+    if should_sniff {
+        if let Ok(Some(snippet)) =
+            tokio::time::timeout(Duration::from_secs(5), read_response_snippet(&mut r, 16 * 1024))
+                .await
+        {
+            let lower = snippet.to_ascii_lowercase();
+            let trimmed = lower.trim_start_matches('\u{feff}').trim_start();
+            if trimmed.starts_with("<!doctype html")
+                || trimmed.starts_with("<html")
+                || trimmed.starts_with("<head")
+            {
+                is_html = true;
+            }
+            if is_html {
+                html_error_reason = detect_html_interstitial(trimmed);
+            }
+        }
+    }
+
+    Ok(RemoteMeta {
+        final_url,
+        total_size,
+        // POST downloads are streamed once; ranged replay of a form submission is not reliable.
+        supports_ranges: false,
         etag,
         suggested_filename,
         content_type,
@@ -991,6 +1348,7 @@ fn emit_segments(
                 downloaded: s.downloaded,
                 total: s.total_bytes(),
                 stolen: s.id >= initial_count,
+                label: None,
             })
             .collect();
         callback(snapshot);
@@ -1305,7 +1663,18 @@ async fn download_single(
     total_size: Option<u64>,
 ) -> Result<u64> {
     let part_path = DownloadState::part_path(output_path);
-    let resp = client.get(&opts.url).send().await?;
+    let resp = if is_post_method(&opts.method) {
+        with_request_spec(
+            client.post(&opts.url).header(ACCEPT_ENCODING, "identity"),
+            &opts.method,
+            opts.body.as_deref(),
+            opts.content_type.as_deref(),
+        )
+        .send()
+        .await?
+    } else {
+        client.get(&opts.url).send().await?
+    };
     if !resp.status().is_success() {
         return Err(PrismError::UnexpectedStatus {
             status: resp.status().as_u16(),
@@ -1380,8 +1749,9 @@ async fn download_single(
                 start: 0,
                 end: total_size.unwrap_or(written).saturating_sub(1),
                 downloaded: written,
-                total: total_size.unwrap_or(written),
+                total: total_size.unwrap_or(0),
                 stolen: false,
+                label: None,
             }]);
         }
     }
@@ -1400,8 +1770,9 @@ async fn download_single(
                     start: 0,
                     end: total_size.unwrap_or(written).saturating_sub(1),
                     downloaded: written,
-                    total: total_size.unwrap_or(written),
+                    total: total_size.unwrap_or(0),
                     stolen: false,
+                    label: None,
                 }]);
             }
         }

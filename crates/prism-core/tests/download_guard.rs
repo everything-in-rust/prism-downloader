@@ -3,7 +3,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use prism_core::{download_file, inspect_download, DownloadOptions, PrismError};
+use prism_core::{
+    download_file, inspect_download, inspect_download_with_request, DownloadOptions, PrismError,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -106,6 +108,21 @@ async fn read_request(
                     headers.insert(key.trim().to_ascii_lowercase(), value.trim().to_string());
                 }
             }
+            let content_length = headers
+                .get("content-length")
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(0);
+            let body_start = pos + 4;
+            while buf.len() < body_start + content_length {
+                let n = stream.read(&mut tmp).await.ok()?;
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            let body = String::from_utf8_lossy(&buf[body_start..buf.len().min(body_start + content_length)])
+                .to_string();
+            headers.insert("__body".to_string(), body);
             return Some((method, target, headers));
         }
         if buf.len() > 64 * 1024 {
@@ -254,6 +271,88 @@ async fn html_disguised_as_binary_with_challenge_marker_is_blocked() {
     let err = download_file(opts).await.unwrap_err();
     assert!(matches!(err, PrismError::Blocked(_)));
     assert!(!output.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn post_handoff_replays_form_body_and_downloads_file() {
+    let payload = Arc::new(sample_bytes(64 * 1024));
+    let base = spawn_mock_server({
+        let payload = payload.clone();
+        move |method, path, headers| {
+            if path != "/download/file" {
+                return MockResponse::new(404, "Not Found", "text/plain", b"not found".to_vec());
+            }
+            if method == "POST" {
+                let body = headers.get("__body").map(String::as_str).unwrap_or("");
+                let ct_ok = headers
+                    .get("content-type")
+                    .map(|v| v.starts_with("application/x-www-form-urlencoded"))
+                    .unwrap_or(false);
+                let cookie_ok = headers
+                    .get("cookie")
+                    .map(|v| v == "sess=xyz")
+                    .unwrap_or(false);
+                let referer_ok = headers
+                    .get("referer")
+                    .map(|v| v == "https://dummyfiles.dev/en/")
+                    .unwrap_or(false);
+                if body == "size=1MB&type=bin&_token=abc" && ct_ok && cookie_ok && referer_ok {
+                    return MockResponse::ok("application/pdf", payload.as_ref().clone())
+                        .header("Content-Disposition", "attachment; filename=\"dummy-1MB.pdf\"");
+                }
+                return MockResponse::new(
+                    419,
+                    "Authentication Timeout",
+                    "text/html",
+                    b"<html>csrf mismatch</html>".to_vec(),
+                );
+            }
+            MockResponse::ok(
+                "text/html; charset=utf-8",
+                b"<!doctype html><html><body><div class=\"cf-turnstile\"></div>Please verify you are human</body></html>"
+                    .to_vec(),
+            )
+        }
+    });
+    let url = format!("{base}/download/file");
+
+    // A plain GET only sees the challenge page and must be declined.
+    let get_info = inspect_download(&url, None, None, Some("dummy-1MB.pdf"), true)
+        .await
+        .unwrap();
+    assert!(!get_info.downloadable);
+
+    // Replaying the captured form POST resolves to the actual file.
+    let info = inspect_download_with_request(
+        &url,
+        Some("https://dummyfiles.dev/en/"),
+        Some("sess=xyz"),
+        Some("dummy-1MB.pdf"),
+        true,
+        "POST",
+        Some("size=1MB&type=bin&_token=abc"),
+        Some("application/x-www-form-urlencoded"),
+    )
+    .await
+    .unwrap();
+    assert!(info.downloadable);
+    assert_eq!(info.suggested_filename.as_deref(), Some("dummy-1MB.pdf"));
+
+    let dir = temp_dir("post-replay");
+    let output = dir.join("dummy-1MB.pdf");
+    let mut opts = DownloadOptions::new(&url);
+    opts.output_path = Some(output.clone());
+    opts.referrer = Some("https://dummyfiles.dev/en/".to_string());
+    opts.cookies = Some("sess=xyz".to_string());
+    opts.method = "POST".to_string();
+    opts.body = Some("size=1MB&type=bin&_token=abc".to_string());
+    opts.content_type = Some("application/x-www-form-urlencoded".to_string());
+
+    let res = download_file(opts).await.unwrap();
+    assert_eq!(res.bytes_written, payload.len() as u64);
+    assert_eq!(std::fs::read(&output).unwrap(), payload.as_ref().clone());
+    assert_eq!(res.used_segments, 1);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

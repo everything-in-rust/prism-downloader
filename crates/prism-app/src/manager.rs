@@ -39,6 +39,12 @@ pub struct DownloadEntry {
     pub referrer: Option<String>,
     #[serde(skip)]
     pub cookies: Option<String>,
+    #[serde(skip)]
+    pub http_method: String,
+    #[serde(skip)]
+    pub body: Option<String>,
+    #[serde(skip)]
+    pub content_type: Option<String>,
     pub connections: usize,
     pub auto_extract: bool,
     pub downloaded_bytes: u64,
@@ -71,6 +77,10 @@ pub struct NewDownloadRequest {
     pub filename: Option<String>,
     pub referrer: Option<String>,
     pub cookies: Option<String>,
+    /// "GET" by default; "POST" when replaying a browser form download.
+    pub http_method: Option<String>,
+    pub body: Option<String>,
+    pub content_type: Option<String>,
     pub connections: Option<usize>,
     pub auto_extract: Option<bool>,
 }
@@ -111,6 +121,9 @@ impl DownloadManager {
                     entry.output_path.clone(),
                     entry.referrer.clone(),
                     entry.cookies.clone(),
+                    entry.http_method.clone(),
+                    entry.body.clone(),
+                    entry.content_type.clone(),
                     entry.connections,
                     entry.auto_extract,
                 ))
@@ -119,13 +132,27 @@ impl DownloadManager {
             }
         };
 
-        if let Some((url, output_path, referrer, cookies, connections, auto_extract)) = task {
+        if let Some((
+            url,
+            output_path,
+            referrer,
+            cookies,
+            http_method,
+            body,
+            content_type,
+            connections,
+            auto_extract,
+        )) = task
+        {
             self.spawn_worker(
                 download_id,
                 url,
                 output_path,
                 referrer,
                 cookies,
+                http_method,
+                body,
+                content_type,
                 connections,
                 auto_extract,
                 true,
@@ -170,8 +197,30 @@ impl DownloadManager {
 
     pub fn enqueue(&self, req: NewDownloadRequest) -> DownloadEntry {
         let url = req.url.trim().to_string();
+        let http_method = req
+            .http_method
+            .as_deref()
+            .unwrap_or("GET")
+            .trim()
+            .to_ascii_uppercase();
+        let body = if http_method == "POST" { req.body } else { None };
+        let content_type = if http_method == "POST" {
+            req.content_type
+        } else {
+            None
+        };
 
-        let (entry, output_path, referrer, cookies, connections, auto_extract) = {
+        let (
+            entry,
+            output_path,
+            referrer,
+            cookies,
+            stored_method,
+            stored_body,
+            stored_content_type,
+            connections,
+            auto_extract,
+        ) = {
             let mut state = self.inner.lock().unwrap();
             let id = state.next_id;
             state.next_id += 1;
@@ -198,6 +247,9 @@ impl DownloadManager {
                 output_path: output_path.clone(),
                 referrer: req.referrer.clone(),
                 cookies: req.cookies.clone(),
+                http_method: http_method.clone(),
+                body: body.clone(),
+                content_type: content_type.clone(),
                 connections,
                 auto_extract,
                 downloaded_bytes: 0,
@@ -217,6 +269,9 @@ impl DownloadManager {
                 output_path,
                 req.referrer,
                 req.cookies,
+                http_method,
+                body,
+                content_type,
                 connections,
                 auto_extract,
             )
@@ -228,6 +283,9 @@ impl DownloadManager {
             output_path,
             referrer,
             cookies,
+            stored_method,
+            stored_body,
+            stored_content_type,
             connections,
             auto_extract,
             false,
@@ -249,6 +307,9 @@ impl DownloadManager {
                     entry.output_path.clone(),
                     entry.referrer.clone(),
                     entry.cookies.clone(),
+                    entry.http_method.clone(),
+                    entry.body.clone(),
+                    entry.content_type.clone(),
                     entry.connections,
                     entry.auto_extract,
                 ))
@@ -257,13 +318,27 @@ impl DownloadManager {
             }
         };
 
-        if let Some((url, output_path, referrer, cookies, connections, auto_extract)) = task {
+        if let Some((
+            url,
+            output_path,
+            referrer,
+            cookies,
+            http_method,
+            body,
+            content_type,
+            connections,
+            auto_extract,
+        )) = task
+        {
             self.spawn_worker(
                 id,
                 url,
                 output_path,
                 referrer,
                 cookies,
+                http_method,
+                body,
+                content_type,
                 connections,
                 auto_extract,
                 false,
@@ -427,6 +502,9 @@ impl DownloadManager {
         output_path: PathBuf,
         referrer: Option<String>,
         cookies: Option<String>,
+        http_method: String,
+        body: Option<String>,
+        content_type: Option<String>,
         connections: usize,
         auto_extract: bool,
         allow_helper_install: bool,
@@ -490,6 +568,9 @@ impl DownloadManager {
             opts.output_path = Some(output_path.clone());
             opts.referrer = referrer;
             opts.cookies = cookies;
+            opts.method = http_method;
+            opts.body = body;
+            opts.content_type = content_type;
             opts.connections = connections;
             opts.allow_helper_install = allow_helper_install;
             opts.progress = Some(progress);

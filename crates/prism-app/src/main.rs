@@ -251,6 +251,9 @@ impl PrismApp {
             filename: None,
             referrer: None,
             cookies: None,
+            http_method: None,
+            body: None,
+            content_type: None,
             connections: Some(self.config.connections),
             auto_extract: Some(self.config.auto_extract_zip),
         });
@@ -1146,49 +1149,104 @@ fn render_download_row(ui: &mut egui::Ui, manager: &DownloadManager, item: &Down
                     .animate(true);
                 ui.add(bar);
 
+                if item.segments.is_empty()
+                    && item.status == DownloadStatus::Downloading
+                    && prism_core::is_hls_manifest(&item.url)
+                {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "HLS: downloading fragments with up to {} parallel connections...",
+                            manager.config().connections
+                        ))
+                        .size(11.5)
+                        .color(TEXT_SECONDARY),
+                    );
+                } else if item.segments.is_empty()
+                    && item.status == DownloadStatus::Downloading
+                    && prism_core::is_streaming_source(&item.url)
+                {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "yt-dlp is fetching video + audio with up to {} parallel connections...",
+                            manager.config().connections
+                        ))
+                        .size(11.5)
+                        .color(TEXT_SECONDARY),
+                    );
+                }
+
                 // Live per-chunk visualization (every active/completed stream + stolen chunks)
                 if !item.segments.is_empty() {
                     ui.add_space(8.0);
-                    ui.label(
-                        RichText::new(format!(
-                            "Chunks ({} active/total{})",
-                            item.segments.len(),
+                    let stream_count = item.segments.len();
+                    let has_video_audio_lanes = item
+                        .segments
+                        .iter()
+                        .any(|s| s.label.as_deref().unwrap_or("").starts_with("video"))
+                        && item
+                            .segments
+                            .iter()
+                            .any(|s| s.label.as_deref().unwrap_or("").starts_with("audio"));
+                    let stream_heading = if stream_count > 1 && has_video_audio_lanes {
+                        format!("{stream_count} streams (video + audio) downloading")
+                    } else if stream_count > 1 {
+                        format!(
+                            "{stream_count} parallel streams downloading{}",
                             if item.stolen_segments > 0 {
                                 format!(", {} dynamically stolen", item.stolen_segments)
                             } else {
                                 String::new()
                             }
-                        ))
-                        .size(11.5)
-                        .color(TEXT_SECONDARY),
+                        )
+                    } else if item.http_method.eq_ignore_ascii_case("POST") {
+                        "1 stream (form download - server generates the file on the fly)".to_string()
+                    } else if prism_core::is_streaming_source(&item.url) {
+                        "1 stream (single combined video+audio format)".to_string()
+                    } else {
+                        "1 stream (this server doesn't support parallel byte-range requests)".to_string()
+                    };
+                    ui.label(
+                        RichText::new(stream_heading)
+                            .size(11.5)
+                            .color(TEXT_SECONDARY),
                     );
                     ui.add_space(4.0);
 
-                    // Draw a sleek unified chunk map strip across the full width (like IDM / Windows disk bar)
-                    let map_width = ui.available_width().max(120.0);
-                    let (map_rect, _) =
-                        ui.allocate_exact_size(Vec2::new(map_width, 14.0), egui::Sense::hover());
-                    let painter = ui.painter();
-                    painter.rect_filled(map_rect, Rounding::same(4.0), BG_CONTROL);
-                    let total_file_bytes = item.total_bytes.unwrap_or(1).max(1) as f32;
-                    for seg in &item.segments {
-                        let x0 = map_rect.left() + (seg.start as f32 / total_file_bytes) * map_rect.width();
-                        let x1 = map_rect.left()
-                            + ((seg.start + seg.downloaded) as f32 / total_file_bytes) * map_rect.width();
-                        if x1 > x0 {
-                            let fill_rect = egui::Rect::from_min_max(
-                                Pos2::new(x0, map_rect.top()),
-                                Pos2::new(x1.min(map_rect.right()), map_rect.bottom()),
-                            );
-                            let color = if seg.stolen { STATUS_EXTRACT } else { ACCENT };
-                            painter.rect_filled(fill_rect, Rounding::same(2.0), color);
-                        }
-                        // Hairline divider at chunk boundary
-                        if x0 > map_rect.left() {
-                            painter.line_segment(
-                                [Pos2::new(x0, map_rect.top()), Pos2::new(x0, map_rect.bottom())],
-                                Stroke::new(1.0_f32, BG_APP),
-                            );
+                    // Draw a sleek unified chunk map strip across the full width (like IDM / Windows
+                    // disk bar). Only when the total size is known - otherwise offsets are meaningless.
+                    if let Some(total_file_bytes) = item.total_bytes.filter(|t| *t > 0) {
+                        let map_width = ui.available_width().max(120.0);
+                        let (map_rect, _) =
+                            ui.allocate_exact_size(Vec2::new(map_width, 14.0), egui::Sense::hover());
+                        let painter = ui.painter();
+                        painter.rect_filled(map_rect, Rounding::same(4.0), BG_CONTROL);
+                        let total_file_bytes = total_file_bytes as f32;
+                        for seg in &item.segments {
+                            let x0 = map_rect.left()
+                                + (seg.start as f32 / total_file_bytes) * map_rect.width();
+                            let x1 = map_rect.left()
+                                + ((seg.start + seg.downloaded) as f32 / total_file_bytes)
+                                    * map_rect.width();
+                            if x1 > x0 {
+                                let fill_rect = egui::Rect::from_min_max(
+                                    Pos2::new(x0, map_rect.top()),
+                                    Pos2::new(x1.min(map_rect.right()), map_rect.bottom()),
+                                );
+                                let color = if seg.stolen { STATUS_EXTRACT } else { ACCENT };
+                                painter.rect_filled(fill_rect, Rounding::same(2.0), color);
+                            }
+                            // Hairline divider at chunk boundary
+                            if x0 > map_rect.left() {
+                                painter.line_segment(
+                                    [
+                                        Pos2::new(x0, map_rect.top()),
+                                        Pos2::new(x0, map_rect.bottom()),
+                                    ],
+                                    Stroke::new(1.0_f32, BG_APP),
+                                );
+                            }
                         }
                     }
 
@@ -1205,10 +1263,14 @@ fn render_download_row(ui: &mut egui::Ui, manager: &DownloadManager, item: &Down
                                 } else {
                                     0.0
                                 };
+                                let base_tag = seg
+                                    .label
+                                    .clone()
+                                    .unwrap_or_else(|| format!("#{}", seg.id + 1));
                                 let tag = if seg.stolen {
-                                    format!("#{}*", seg.id + 1)
+                                    format!("{base_tag}*")
                                 } else {
-                                    format!("#{}", seg.id + 1)
+                                    base_tag
                                 };
                                 ui.horizontal(|ui| {
                                     ui.set_min_width(col_w);
@@ -1217,18 +1279,28 @@ fn render_download_row(ui: &mut egui::Ui, manager: &DownloadManager, item: &Down
                                             .size(11.0)
                                             .color(if seg.stolen { STATUS_EXTRACT } else { TEXT_SECONDARY }),
                                     );
+                                    let seg_complete = seg.total > 0 && seg.downloaded >= seg.total;
                                     let seg_bar = egui::ProgressBar::new(seg_frac)
-                                        .desired_width((col_w - 110.0).max(50.0))
-                                        .desired_height(8.0)
-                                        .fill(if seg.stolen { STATUS_EXTRACT } else { ACCENT });
+                                        .desired_width((col_w - 140.0).max(50.0))
+                                        .desired_height(9.0)
+                                        .fill(if seg.stolen {
+                                            STATUS_EXTRACT
+                                        } else if seg_complete {
+                                            STATUS_OK
+                                        } else {
+                                            ACCENT
+                                        })
+                                        .animate(true);
                                     ui.add(seg_bar);
+                                    let seg_text = if seg.total > 0 {
+                                        format!("{}%", (seg_frac * 100.0).round() as u32)
+                                    } else {
+                                        format_bytes(seg.downloaded)
+                                    };
                                     ui.label(
-                                        RichText::new(format!(
-                                            "{}%",
-                                            (seg_frac * 100.0).round() as u32
-                                        ))
-                                        .size(10.5)
-                                        .color(TEXT_MUTED),
+                                        RichText::new(seg_text)
+                                            .size(10.5)
+                                            .color(TEXT_MUTED),
                                     );
                                 });
                                 if i % 2 == 1 {
@@ -1262,14 +1334,16 @@ fn render_download_row(ui: &mut egui::Ui, manager: &DownloadManager, item: &Down
                     String::new()
                 };
 
+                let stream_word = if item.used_segments == 1 { "stream" } else { "streams" };
                 ui.label(
                     RichText::new(format!(
-                        "{} of {}{}{} · {} streams{}",
+                        "{} of {}{}{} · {} {}{}",
                         format_bytes(item.downloaded_bytes),
                         total_label,
                         speed_label,
                         eta_label,
                         item.used_segments,
+                        stream_word,
                         steal_label,
                     ))
                     .size(12.0)

@@ -17,6 +17,107 @@ const TYPE_EXTENSIONS = {
 };
 
 const handlingIds = new Set();
+const pendingPostRequests = [];
+const PENDING_POST_TTL_MS = 15000;
+
+function decodeUploadBytes(value) {
+  if (value == null) return null;
+  if (value instanceof ArrayBuffer) return new TextDecoder().decode(new Uint8Array(value));
+  if (ArrayBuffer.isView(value)) {
+    return new TextDecoder().decode(new Uint8Array(value.buffer, value.byteOffset, value.byteLength));
+  }
+  return null;
+}
+
+function prunePendingPosts(now = Date.now()) {
+  while (pendingPostRequests.length > 0 && now - pendingPostRequests[0].time > PENDING_POST_TTL_MS) {
+    pendingPostRequests.shift();
+  }
+}
+
+// Capture POST form bodies (e.g. download buttons that submit a form instead of linking
+// directly to the file) so Prism can replay the exact request instead of doing a GET.
+function rememberPostRequest(details) {
+  if (details.method !== "POST") return;
+  if (details.url.startsWith(PRISM_BASE)) return;
+  const rb = details.requestBody;
+  if (!rb || rb.error) return;
+
+  let body = null;
+  let contentType = null;
+
+  if (rb.formData && typeof rb.formData === "object") {
+    const params = new URLSearchParams();
+    let replayable = true;
+    for (const [key, values] of Object.entries(rb.formData)) {
+      const list = Array.isArray(values) ? values : [values];
+      for (const value of list) {
+        if (typeof value === "string") {
+          params.append(key, value);
+        } else {
+          replayable = false;
+        }
+      }
+    }
+    if (replayable && params.toString()) {
+      body = params.toString();
+      contentType = "application/x-www-form-urlencoded";
+    }
+  } else if (Array.isArray(rb.raw) && rb.raw.length > 0) {
+    const parts = [];
+    let replayable = true;
+    for (const item of rb.raw) {
+      if (item && item.bytes) {
+        const text = decodeUploadBytes(item.bytes);
+        if (text === null) {
+          replayable = false;
+          break;
+        }
+        parts.push(text);
+      } else {
+        // File uploads are not replayable here.
+        replayable = false;
+        break;
+      }
+    }
+    if (replayable) {
+      body = parts.join("");
+      const trimmed = body.trim();
+      if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+        contentType = "application/json";
+      } else if (/^[^=&\s]+=[^&]*(?:&[^=&\s]+=[^&]*)*$/.test(trimmed)) {
+        contentType = "application/x-www-form-urlencoded";
+      }
+    }
+  }
+
+  if (body === null) return;
+  const now = Date.now();
+  prunePendingPosts(now);
+  pendingPostRequests.push({ url: details.url, body, contentType, time: now });
+  if (pendingPostRequests.length > 25) pendingPostRequests.shift();
+}
+
+if (chrome.webRequest && chrome.webRequest.onBeforeRequest) {
+  chrome.webRequest.onBeforeRequest.addListener(
+    rememberPostRequest,
+    { urls: ["<all_urls>"] },
+    ["requestBody"]
+  );
+}
+
+function takePendingPost(urls) {
+  if (urls.length === 0) return null;
+  prunePendingPosts();
+  for (let i = pendingPostRequests.length - 1; i >= 0; i--) {
+    const entry = pendingPostRequests[i];
+    if (urls.includes(entry.url)) {
+      pendingPostRequests.splice(i, 1);
+      return entry;
+    }
+  }
+  return null;
+}
 
 async function getSettings() {
   const stored = await chrome.storage.sync.get(DEFAULT_SETTINGS);
@@ -77,7 +178,18 @@ async function getCookieHeader(url) {
   }
 }
 
-async function sendToPrism({ url, filename, referrer, connections, autoExtract, cookies, strict }) {
+async function sendToPrism({
+  url,
+  filename,
+  referrer,
+  connections,
+  autoExtract,
+  cookies,
+  strict,
+  method,
+  body,
+  contentType,
+}) {
   const res = await fetch(`${PRISM_BASE}/api/downloads?ext=1`, {
     method: "POST",
     headers: {
@@ -90,6 +202,9 @@ async function sendToPrism({ url, filename, referrer, connections, autoExtract, 
       referrer: referrer || null,
       cookies: cookies || null,
       strict: strict === true,
+      method: method || null,
+      body: typeof body === "string" ? body : null,
+      content_type: contentType || null,
       connections: connections || null,
       auto_extract: typeof autoExtract === "boolean" ? autoExtract : null,
     }),
@@ -163,7 +278,10 @@ chrome.contextMenus.onClicked.addListener(async (info) => {
 });
 
 chrome.downloads.onCreated.addListener(async (item) => {
-  const rawUrl = item.finalUrl || item.url || "";
+  const initialUrl = item.url || "";
+  const finalUrl = item.finalUrl || "";
+  const post = takePendingPost([initialUrl, finalUrl].filter(Boolean));
+  const rawUrl = post ? post.url : finalUrl || initialUrl;
   if (
     !rawUrl.startsWith("http://") &&
     !rawUrl.startsWith("https://") &&
@@ -205,6 +323,9 @@ chrome.downloads.onCreated.addListener(async (item) => {
       cookies,
       // Browser handoffs expect a real file: reject HTML/login/challenge pages so Chrome finishes them.
       strict: true,
+      method: post ? "POST" : null,
+      body: post ? post.body : null,
+      contentType: post ? post.contentType : null,
       connections: settings.connections,
       autoExtract: settings.autoExtract,
     });
