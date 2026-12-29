@@ -2,7 +2,7 @@
 ; Built automatically in GitHub Actions on windows-latest.
 
 #define MyAppName "Prism Downloader"
-#define MyAppVersion "0.2.1"
+#define MyAppVersion "0.2.2"
 #define MyAppPublisher "Open Sorcerer Lab"
 #define MyAppURL "https://github.com/open-sorcerer-lab/prism-downloader"
 #define MyAppExeName "prism-app.exe"

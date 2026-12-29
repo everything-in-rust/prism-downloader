@@ -83,6 +83,7 @@ struct PrismApp {
     logo_tex: Option<TextureHandle>,
     tray: Option<TrayHandle>,
     quitting: bool,
+    close_confirm: bool,
 }
 
 impl PrismApp {
@@ -156,6 +157,7 @@ impl PrismApp {
             logo_tex,
             tray,
             quitting: false,
+            close_confirm: false,
         }
     }
 
@@ -164,13 +166,17 @@ impl PrismApp {
             restore_native_window(&self.native_hwnd, ctx);
         }
 
-        if ctx.input(|i| i.viewport().close_requested())
-            && self.config.minimize_to_tray
-            && !self.quitting
-            && self.tray.is_some()
-        {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            hide_native_window(&self.native_hwnd, ctx);
+        if ctx.input(|i| i.viewport().close_requested()) && !self.quitting {
+            if self.manager.has_active() {
+                // Never let the window close button silently stop an active download.
+                // Confirm with the user and default to keeping Prism running in the background.
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.close_confirm = true;
+                ctx.request_repaint();
+            } else if self.config.minimize_to_tray && self.tray.is_some() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                hide_native_window(&self.native_hwnd, ctx);
+            }
         }
 
         let Some(tray) = &self.tray else {
@@ -272,6 +278,7 @@ impl eframe::App for PrismApp {
 
         if self.view == ViewMode::Setup {
             self.render_setup(ctx, online);
+            self.render_close_confirm(ctx);
             return;
         }
 
@@ -428,10 +435,148 @@ impl eframe::App for PrismApp {
                     });
                 });
         }
+
+        self.render_close_confirm(ctx);
     }
 }
 
 impl PrismApp {
+    fn render_close_confirm(&mut self, ctx: &egui::Context) {
+        if !self.close_confirm {
+            return;
+        }
+        let active = self.manager.active_count();
+        let has_tray = self.tray.is_some();
+        // 0 = Cancel, 1 = Keep running in background, 2 = Quit and stop downloads
+        let mut choice: Option<u8> = None;
+
+        egui::Window::new(if active > 0 {
+            "Downloads still running"
+        } else {
+            "Close Prism?"
+        })
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+        .frame(
+            egui::Frame::none()
+                .fill(BG_SURFACE)
+                .stroke(Stroke::new(1.0_f32, ACCENT))
+                .rounding(Rounding::same(12.0))
+                .inner_margin(egui::Margin::same(22.0)),
+        )
+        .show(ctx, |ui| {
+            ui.set_max_width(430.0);
+            if active > 0 {
+                ui.label(
+                    RichText::new(format!(
+                        "{active} download{} still running.",
+                        if active == 1 { "" } else { "s" }
+                    ))
+                    .size(14.0)
+                    .strong()
+                    .color(TEXT_PRIMARY),
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(
+                        "Closing now would stop it. Keep Prism running in the background and your download will finish automatically.",
+                    )
+                    .size(12.5)
+                    .color(TEXT_SECONDARY),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(if has_tray {
+                        "Prism will stay in the system tray. Click the tray icon to reopen it."
+                    } else {
+                        "Prism will minimize to the taskbar and keep downloading."
+                    })
+                    .size(11.5)
+                    .color(TEXT_MUTED),
+                );
+            } else {
+                ui.label(
+                    RichText::new("All downloads have finished.")
+                        .size(13.0)
+                        .color(TEXT_SECONDARY),
+                );
+            }
+            ui.add_space(16.0);
+            ui.horizontal(|ui| {
+                let cancel_btn = egui::Button::new(
+                    RichText::new("Cancel").size(13.0).color(TEXT_SECONDARY),
+                )
+                .fill(BG_CONTROL)
+                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                .rounding(Rounding::same(7.0))
+                .min_size(Vec2::new(78.0, 34.0));
+                if ui.add(cancel_btn).clicked() {
+                    choice = Some(0);
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let keep_btn = egui::Button::new(
+                        RichText::new(if active > 0 {
+                            "Keep downloading"
+                        } else {
+                            "Keep running in tray"
+                        })
+                        .size(13.0)
+                        .strong()
+                        .color(ACCENT_INK),
+                    )
+                    .fill(ACCENT)
+                    .rounding(Rounding::same(7.0))
+                    .min_size(Vec2::new(172.0, 34.0));
+                    if ui.add(keep_btn).clicked() {
+                        choice = Some(1);
+                    }
+
+                    ui.add_space(4.0);
+                    let quit_btn = egui::Button::new(
+                        RichText::new(if active > 0 {
+                            "Quit & stop"
+                        } else {
+                            "Close Prism"
+                        })
+                        .size(13.0)
+                        .color(if active > 0 { STATUS_ERR } else { TEXT_SECONDARY }),
+                    )
+                    .fill(BG_CONTROL)
+                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                    .rounding(Rounding::same(7.0))
+                    .min_size(Vec2::new(112.0, 34.0));
+                    if ui.add(quit_btn).clicked() {
+                        choice = Some(2);
+                    }
+                });
+            });
+        });
+
+        match choice {
+            Some(0) => {
+                self.close_confirm = false;
+                ctx.request_repaint();
+            }
+            Some(1) => {
+                self.close_confirm = false;
+                if self.tray.is_some() {
+                    hide_native_window(&self.native_hwnd, ctx);
+                } else {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                }
+                ctx.request_repaint();
+            }
+            Some(2) => {
+                self.close_confirm = false;
+                self.quitting = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            _ => {}
+        }
+    }
+
     fn render_setup(&mut self, ctx: &egui::Context, online: bool) {
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(BG_APP))
@@ -764,7 +909,8 @@ impl PrismApp {
         ui.add_space(6.0);
         ui.checkbox(
             &mut self.config.minimize_to_tray,
-            RichText::new("Keep running in system tray when closed").color(TEXT_PRIMARY),
+            RichText::new("Keep running in system tray when no downloads are active")
+                .color(TEXT_PRIMARY),
         );
         ui.add_space(6.0);
         ui.checkbox(

@@ -184,15 +184,25 @@ impl DownloadManager {
     }
 
     pub fn has_active(&self) -> bool {
-        self.inner.lock().unwrap().entries.iter().any(|e| {
-            matches!(
-                e.status,
-                DownloadStatus::Queued
-                    | DownloadStatus::Downloading
-                    | DownloadStatus::Extracting
-                    | DownloadStatus::Converting
-            )
-        })
+        self.active_count() > 0
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap()
+            .entries
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e.status,
+                    DownloadStatus::Queued
+                        | DownloadStatus::Downloading
+                        | DownloadStatus::Extracting
+                        | DownloadStatus::Converting
+                )
+            })
+            .count()
     }
 
     pub fn enqueue(&self, req: NewDownloadRequest) -> DownloadEntry {
